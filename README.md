@@ -14,8 +14,11 @@
 - [x] M1 朴素推理引擎 + 分页 KV Cache + HF 一致性测试（`benchmarks/parity_check.py` 用于真实模型验收）
 - [ ] M2 连续批处理 + 分块 Prefill + 调度循环
 - [ ] M3 适配器池 + Triton SGMV kernel（多 LoRA 异构批处理）
-- [ ] M4 OpenAI 兼容 API + SSE + 取消 + 配额
-- [ ] M5 QLoRA 训练任务 + 适配器仓库 + 评测门禁
+- [ ] M4 平台控制面：FastAPI + Postgres + Redis、租户/API Key/scope 鉴权、限流、配额与用量、OpenAI 兼容 API + SSE + 取消
+- [ ] M5 训练平台：数据集上传、训练任务队列/worker/重试/取消、QLoRA、评测门禁、adapter 版本
+- [ ] M6 稳定性与运维：故障注入、压测、配额对账重建、管理 CLI（可选简单管理页）
+
+详细数据模型、接口清单与 12 周排期见 [docs/design.md](docs/design.md) 第 4、6 节。
 
 ## 环境
 
@@ -48,7 +51,7 @@ cd /d/loraserve
 .venv/Scripts/python.exe benchmarks/baseline.py --model Qwen/Qwen2.5-0.5B-Instruct --max-new-tokens 128 --repeats 3
 ```
 
-注意：Triton kernel 仍建议在 WSL2/Linux 下开发，Windows 原生环境不安装 Triton。
+注意：Triton kernel 仍建议在 WSL2/Linux 下开发，Windows 原生环境不安装 Triton；M4 的 Postgres/Redis 也计划在 WSL2 内用 docker compose 启动（详见 [docs/design.md](docs/design.md) 4.5 节）。
 
 如果只跑纯 Python 测试（例如当前 Windows 环境），不需要安装任何第三方依赖：
 

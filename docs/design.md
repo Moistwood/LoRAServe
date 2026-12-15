@@ -7,10 +7,11 @@
 - 分页 KV Cache、连续批处理、分块 Prefill；
 - 多 LoRA 异构连续批处理（同一 batch 混跑不同适配器）；
 - 适配器内存池（GPU slot + CPU 锁页内存 + LRU + 异步换入换出）；
-- OpenAI 兼容 API（SSE 流式、取消传播、多租户 API Key、token 配额）；
-- 后续接入 QLoRA 训练任务、适配器版本与评测门禁。
+- **平台控制面**：多租户、API Key/scope 鉴权、限流、实时配额与用量流水、模型与适配器注册、训练任务队列、评测门禁、审计与指标；
+- OpenAI 兼容 API（SSE 流式、取消传播）；
+- QLoRA 训练任务与适配器版本/评测门禁。
 
-**MVP 非目标**：分布式多机、训练框架本身、Web 前端、NVMe 层、CUDA C++ 重写。这些作为 M6+ 或后续工作。
+**MVP 非目标**：分布式多机、从零写训练框架、完整 Web 前端、NVMe 层、CUDA C++ 重写、按量支付的第三方支付渠道。这些作为 M6+ 或后续工作；控制面采用“单进程 FastAPI + 独立训练 worker + Postgres/Redis”，不拆微服务。
 
 **核心取舍**：
 
@@ -32,11 +33,18 @@
 ## 2. 总体架构
 
 ```
-客户端 / SDK
+客户端 / SDK / 管理 CLI
    │  HTTP + SSE（OpenAI 兼容）
    ▼
-FastAPI 接入层 ── 鉴权 / 配额预扣 / 取消
-   │  request queue
+FastAPI 接入层 ── 鉴权(API Key/scope) / 限流 / 配额预扣 / SSE / 取消 / 幂等
+   │  request queue ▲ token stream
+   │
+   ├── 控制面存储
+   │     ├─ Postgres：租户、API Key、配额、adapter、训练任务、评测、用量流水
+   │     └─ Redis：实时配额/限流计数、取消事件、worker 唤醒
+   │
+   └── 训练 Worker（独立进程）
+         └─ QLoRA 子进程 → 产物登记 adapter → 评测门禁 → 上线/拒绝
    ▼
 Scheduler（引擎线程）
    ├─ BlockManager：分页 KV，block_table，ref_count
@@ -51,6 +59,8 @@ Model Runner
    ▼
 采样 → 逐 token 推回接入层 → SSE 客户端
 ```
+
+请求生命周期：推理请求 `WAITING → RUNNING → FINISHED`（显存不足可 `PREEMPTED → WAITING`）；训练任务 `QUEUED → RUNNING → SUCCEEDED / FAILED / CANCELLED`；adapter 版本 `PENDING_EVAL → ACTIVE / REJECTED / INACTIVE`。
 
 请求生命周期：`WAITING → RUNNING → FINISHED`；显存不足时可 `RUNNING → PREEMPTED → WAITING`（释放 KV，之后重新 Prefill）。
 
@@ -134,18 +144,114 @@ delta[t, o] = scale * (X[t, :] @ A[s]^T) @ B[s]^T
 
 正确性判据：同一批混合多个 adapter 的 greedy 输出，与“逐个适配器单独调用 HF + PEFT”的输出完全一致。
 
-## 4. API 与配额（M4）
+## 4. 平台后端：租户、API 与训练控制面（M4/M5）
 
-`POST /v1/chat/completions`（Bearer API Key），`model` 字段标识 `base` 或某个 adapter 名称；支持 `stream=true` 返回 SSE：
+控制面是一等公民，不只是推理接口的包装。目标是形成一个传统后端闭环：
+**租户/API Key → 鉴权限流 → 推理/训练请求 → 引擎或 worker → 用量/状态落库 → 查询与审计**。
+实现上用单进程 FastAPI（模块化分层，不拆微服务）+ 独立训练 worker + Postgres + Redis。
 
-```
-data: {"id":"...","choices":[{"delta":{"content":"..."}}]}
-data: [DONE]
-```
+### 4.1 组件与职责
 
-- 请求进入前按 `prompt_tokens + max_tokens` 预扣租户额度（Redis Lua 原子操作），结束时按实际用量结算、退还多扣部分；
-- 客户端断开连接 → 取消信号入队 → 调度器释放该序列的 KV 块与 adapter 引用；
-- 每步上报指标：`queue_time`、`prefill_time`、`decode_time`、tokens、adapter 命中/换入耗时。
+| 组件 | 职责 |
+|---|---|
+| FastAPI 接入层 | 鉴权、scope 校验、限流、配额预扣/结算、请求校验、SSE 流式、取消传播、幂等、错误码规范 |
+| 控制面模块（同进程） | 租户/API Key 管理、数据集上传、adapter 注册与上下线、训练任务提交/查询/取消、评测结果、用量与审计查询 |
+| Postgres | 业务数据的权威存储：租户、Key、配额、数据集、adapter、训练任务、评测、用量流水、审计事件 |
+| Redis | 实时配额计数、RPM/TPM 限流、取消事件、worker 唤醒；计数可丢失并从 DB 重建 |
+| 训练 Worker（独立进程） | 用 DB 任务表领任务，子进程跑 QLoRA；心跳/租约、取消、重试、产物登记、调评测门禁 |
+| 引擎线程 | 只处理 Sequence、调度、显存与 adapter 显存池；与接入层通过请求队列 + 每请求 token 通道解耦 |
+
+训练与推理共享同一份 adapter 仓库：只有 `ACTIVE` 的 adapter 会出现在推理的 `model` 解析和 `GET /v1/models` 中。
+
+### 4.2 数据模型（Postgres）
+
+核心 9 张表；所有表带 `created_at`，状态列用枚举/CHECK 约束，关键状态迁移用“条件 UPDATE + 检查影响行数”的 CAS 写法。
+
+| 表 | 关键字段 | 约束/索引 |
+|---|---|---|
+| `tenants` | `id uuid pk, name, status` | `name` 唯一；`status ∈ {active, suspended}` |
+| `api_keys` | `id, tenant_id fk, key_hash, key_prefix, scopes text[], status, last_used_at` | `key_hash` 唯一；明文只在创建时返回一次，存 SHA-256；`scopes ⊆ {inference, control, admin}` |
+| `tenant_quotas` | `tenant_id pk/fk, monthly_token_limit, rpm_limit, tpm_limit` | 每租户一行，默认值来自配置 |
+| `datasets` | `id, tenant_id, name, path, num_samples, sha256, size_bytes` | `(tenant_id, name)` 唯一；JSONL 校验 + 大小上限 |
+| `adapters` | `id, tenant_id, name, base_model, version, rank, artifact_path, status, created_at, updated_at` | `(tenant_id, name, version)` 唯一；`status ∈ {PENDING_EVAL, ACTIVE, INACTIVE, REJECTED}` |
+| `training_jobs` | `id, tenant_id, base_model, adapter_name, dataset_id fk, hyperparams jsonb, status, attempts, progress, error, cancel_requested bool, heartbeat_at, result_adapter_id, client_token, started_at, finished_at` | `(tenant_id, client_token)` 唯一（提交幂等）；`status ∈ {QUEUED, RUNNING, SUCCEEDED, FAILED, CANCELLED}`；`(status, heartbeat_at)` 索引供 worker 扫描 |
+| `eval_runs` | `id, tenant_id, adapter_id fk, dataset_path, metrics jsonb, passed bool` | 按 `adapter_id` 查最新评测；决定 adapter 能否上线 |
+| `usage_records` | `id, request_id unique, tenant_id, adapter_id nullable, model, prompt_tokens, completion_tokens, total_tokens, stream bool, status, queue_ms, prefill_ms, decode_ms, total_ms` | `request_id` 唯一保证结算幂等；`(tenant_id, created_at)` 索引用于用量查询/对账 |
+| `audit_events` | `id, tenant_id, actor_key_id, action, target_type, target_id, metadata jsonb` | 记录租户/Key/配额变更、adapter 上下线、任务取消等操作 |
+
+`training_jobs` 与 `adapters` 之间不设硬删除：任务失败保留记录，adapter 下线是改状态，便于审计和复现。
+
+### 4.3 HTTP 接口
+
+鉴权：`Authorization: Bearer ls_<prefix>.<secret>`；scope 不满足返回 403。错误体统一为
+`{"error": {"message", "type", "code", "request_id"}}`，响应头带 `x-request-id`。
+
+**推理（OpenAI 兼容）**
+
+- `POST /v1/chat/completions`：`model` 取 `base` 或某租户下 `ACTIVE` adapter 名称；`messages` 按 tokenizer chat template 转成 token；支持 `stream=true`（SSE，`data: {...}\n\n`，结束 `data: [DONE]`）与 `stream_options.include_usage`；支持 `temperature/top_p/max_tokens`（M2 起完整采样）、`stop`、`client_request_id`（幂等）。
+- `GET /v1/models`：基座 + 当前租户 `ACTIVE` adapter。
+- `GET /v1/usage?from=&to=&group_by=day|adapter`：租户用量汇总。
+
+**租户控制面**
+
+- `GET /v1/adapters`、`GET /v1/adapters/{id}`、`GET /v1/adapters/{id}/evaluations`
+- `POST /v1/adapters/{id}/activate`、`POST /v1/adapters/{id}/deactivate`
+- `POST /v1/datasets`（multipart JSONL 上传，校验格式/大小，算 sha256）、`GET /v1/datasets`
+- `POST /v1/fine_tuning/jobs`、`GET /v1/fine_tuning/jobs`、`GET /v1/fine_tuning/jobs/{id}`、`POST /v1/fine_tuning/jobs/{id}/cancel`
+
+**管理（admin scope）**
+
+- `POST /admin/tenants`、`PATCH /admin/tenants/{id}`
+- `POST /admin/tenants/{id}/keys`（返回一次明文 Key）、`DELETE /admin/keys/{id}`（吊销）
+- `PATCH /admin/tenants/{id}/quotas`
+- `GET /admin/jobs`、`GET /admin/usage`、`GET /admin/audit`
+
+**运维**
+
+- `GET /healthz`（进程存活）、`GET /readyz`（DB/Redis/引擎就绪）、`GET /metrics`（Prometheus）。
+
+### 4.4 关键流程与一致性设计
+
+**SSE 流式、取消与慢客户端**
+
+- 引擎线程每生成 token 通过 `loop.call_soon_threadsafe` 推入该请求的 `asyncio.Queue(maxsize=256)`；
+- 客户端断开 → 设置取消事件入队 → 调度器在步边界丢弃序列、释放 KV 块与 adapter 引用；仍推送一个终止信号让 SSE 协程退出；
+- 慢客户端导致 token 队列满时取消该请求并返回错误事件，**不能阻塞引擎线程**（推理引擎只保证不被单个慢连接拖住）；
+- 预扣额度按实际生成 token 结算，取消请求记 `CANCELLED` 并写用量流水。
+
+**配额与限流**
+
+- 请求进入时估算 `prompt_tokens + max_tokens`，在 Redis 用一个 Lua 脚本原子完成：RPM 滑动窗口/令牌桶检查、月度 token 配额预扣、登记 reservation（带 TTL）；
+- 结束（成功/取消/异常）时 Lua 按实际用量结算：多退少补或补扣，并删除 reservation；随后在 DB 事务中插入 `usage_records`（`request_id` 唯一，重复结算返回已存在）；
+- Redis 是实时扣减的原子点，Postgres 是对账/查询的权威来源；Redis 重启/丢数据时从 `usage_records` 汇总重建当期计数，进程重启会取消进行中的请求并释放其 reservation；
+- Redis 不可用时配额/限流 fail-closed（返回 503），避免超发；同时通过指标告警。
+
+**多租户与安全**
+
+- API Key 只在创建时返回明文，DB 存哈希；鉴权结果带短 TTL 缓存，吊销后最迟一个 TTL 生效（或吊销时主动清缓存）；
+- 所有租户资源查询强制带 `tenant_id` 谓词；adapter/数据集路径做白名单与 `..` 校验；不记录 prompt 明文（调试开关除外）；
+- 管理操作写 `audit_events`；`/admin/*` 仅 admin scope。
+
+**训练任务**
+
+- 提交时 `(tenant_id, client_token)` 唯一保证幂等重试返回同一个任务；
+- Worker 用 `SELECT ... FOR UPDATE SKIP LOCKED` 原子领取任务并写 `heartbeat_at`；崩溃后超过租约时间的 `RUNNING` 任务被回收，`attempts` 递增，超过上限转 `FAILED`；
+- 训练在子进程中执行，取消时先置 `cancel_requested=true`，worker 轮询到后终止子进程树并清理临时文件，任务转 `CANCELLED`（子进程无法响应则 `kill`）；
+- 训练成功后登记 adapter 为 `PENDING_EVAL`，再跑评测（结果写 `eval_runs`）：通过才置 `ACTIVE`，不通过置 `REJECTED`；同一 adapter 版本的评测可重跑；
+- `activate/deactivate` 只对已通过评测的版本生效；正在被推理引用的 adapter 由引擎侧的 `AdapterPool` 引用计数保护，不因控制面状态变化而被立即卸载。
+
+**可观测性**
+
+- 结构化 JSON 日志带 `request_id/tenant_id/job_id`；
+- Prometheus 指标：请求量/错误码、限流与配额拒绝数、队列长度、waiting/running 序列数、KV 块利用率、TTFT/TPOT 直方图、adapter 命中与换入耗时、训练任务各状态数量、worker 心跳延迟；
+- 每步引擎统计 `queue_time`、`prefill_time`、`decode_time`、tokens。
+
+### 4.5 部署与环境
+
+- 推荐运行环境：WSL2 Ubuntu（M3 的 Triton kernel 需要 Linux）运行引擎、FastAPI、训练 worker；
+- Postgres 16 + Redis 7 用 WSL2 内的 docker compose 启动（若机器不便装 Docker，则改为 WSL2 内原生安装，接口不变）；
+- Windows 原生 Python 环境保留用于纯 Python 单元测试与 M0 基线，不再承担 Triton 路径；
+- 配置全部走环境变量（`DATABASE_URL`、`REDIS_URL`、`LORASERVE_API_KEY_PEPPER` 等），仓库提供 `.env.example` 与 `docker-compose.yml`。
 
 ## 5. 正确性与性能验证
 
@@ -156,12 +262,16 @@ data: [DONE]
 - 引擎 greedy 输出与 HF 逐 token 一致（M1）；
 - 多适配器混合 batch 输出与逐个适配器单独推理一致（M3）；
 - 取消/抢占/换入换出后 `num_used_blocks == 0`、adapter 引用计数归零（M2–M4）；
-- 并发压测下无重复 token、无丢失 token、无死锁。
+- 并发压测下无重复 token、无丢失 token、无死锁；
+- 后端：鉴权/scope/吊销、配额预扣结算与并发不超发、幂等重复请求、SSE 断连取消、慢客户端不阻塞引擎；
+- 训练任务：worker 崩溃后租约回收重试、取消能杀掉子进程、重复提交幂等、评测门禁阻止未通过版本上线；
+- 故障注入：Redis 不可用、DB 写失败、worker 被 kill、训练失败重试上限。
 
 ### 5.2 性能实验（4060，同机对比）
 
 - 基线：HF `generate` 逐请求串行；
 - 对比：本引擎连续批处理；多 LoRA 场景下“按适配器串行” vs “混合批处理”；
+- 控制面开销：直连引擎 vs 经 FastAPI + SSE 的额外 TTFT；并发流式/非流式 API 压测；
 - 负载：固定 prompt 长度分布 + 泊松到达，混合 3–5 个 adapter；
 - 指标：吞吐（tokens/s）、TTFT P50/P99、TPOT P50/P99、显存峰值、adapter 换入延迟；
 - 纪律：插电、固定性能模式、warmup、多轮取中位数；不引用别的大卡数据。
@@ -170,17 +280,36 @@ data: [DONE]
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
-| M0 | 环境 + 仓库 + HF 基线 | 4060 跑通 0.5B，记录 TTFT/显存 |
-| M1 | 朴素引擎 + BlockManager | HF greedy 一致；BlockManager 测试通过 |
-| M2 | 连续批处理 + 分块 Prefill | 吞吐优于串行；压测脚本可复跑 |
-| M3 | AdapterPool + SGMV | 混合适配器正确性通过；相对按适配器串行有吞吐提升 |
-| M4 | API + SSE + 取消 + 配额 | 并发流式稳定；取消后零泄漏 |
-| M5 | QLoRA 训练 + 适配器仓库 + 评测门禁 | 训练出的 adapter 可被 API 调用 |
-| M6+ | 前缀缓存、公平调度、CUDA C++ 重写、NVMe 层 | 按余力追加 |
+| M0 | 环境 + 仓库 + HF 基线 | 4060 跑通 0.5B，记录 TTFT/显存（已完成，见 `docs/results.md`） |
+| M1 | 朴素引擎 + BlockManager | HF greedy 一致；BlockManager 测试通过（已完成，真实模型验收 `benchmarks/parity_check.py`） |
+| M2 | 连续批处理 + 分块 Prefill + 调度循环 | 吞吐优于串行；压测脚本可复跑 |
+| M3 | AdapterPool + SGMV（Triton kernel） | 混合适配器正确性通过；相对按适配器串行有吞吐提升 |
+| M4 | **平台控制面**：FastAPI + Postgres + Redis；租户/API Key/scope；模型与 adapter 注册；推理 API + SSE + 取消；限流 + 配额 + 用量流水；指标 | 多租户并发流式稳定；断连取消零泄漏；重复请求幂等；并发下配额不超发 |
+| M5 | **训练平台**：数据集上传、训练任务队列/worker/重试/取消、QLoRA 训练、adapter 版本、评测门禁 | 训练出的 adapter 通过评测后可被 API 调用；worker 崩溃可恢复；未通过评测不可上线 |
+| M6 | 稳定性与运维：故障注入、压测、对账重建、管理 CLI、可选简单管理页、前缀缓存/公平调度/CUDA C++ 等 | 压测与恢复测试通过；数据可对账；按余力追加 |
+
+### 6.1 三个月排期（12 周，按每周约 20 小时估算）
+
+如果某周投入更多，可压缩 M6 或提前进入后端；若某周投入少，用 W12 缓冲吸收。
+
+| 周 | 目标 | 产出/验收 |
+|---|---|---|
+| W1–2 | M2 连续批处理 + 分块 Prefill + 调度器 | 调度器/抢占测试、请求级与 batch 级 greedy 一致性、压测脚本与对比数据 |
+| W3–4 | M3 AdapterPool + Triton SGMV | 在 WSL2 中验证 CUDA/Triton，多 LoRA 混合 batch 与逐个 HF+PEFT 输出一致，测加速比 |
+| W5–6 | M4A 控制面地基 + 非流式推理 | FastAPI 工程结构、WSL2 Postgres/Redis（docker compose）、鉴权/租户/Key、模型与 adapter 注册、`/v1/chat/completions` 非流式接入引擎、迁移脚本 |
+| W7 | M4B 流式与配额 | SSE、取消、慢客户端策略、Redis Lua 限流/配额/结算、usage 落库、幂等、`/metrics`、后端测试 |
+| W8–9 | M5 训练平台 | 数据集上传、任务表 + worker（SKIP LOCKED/租约/重试/取消）、QLoRA 训练子进程、adapter 版本、评测门禁、端到端“训练→评测→上线→推理” |
+| W10 | 集成与压测 | 并发压测（流式/非流式/混合 adapter）、故障注入（Redis 挂、worker kill、客户端断连、OOM）、配额对账测试、性能结果 |
+| W11 | 文档与演示 | 更新 README/design/results、`.env.example`、docker-compose、演示脚本、管理 CLI、面试要点梳理 |
+| W12 | 缓冲与补测 | 还技术债/补边界测试；可选简单管理页或 M6 前缀缓存；模拟面试 |
+
+前端不属于核心范围；若 W11 有余力，只做一个只读的用量/任务状态页即可，不投入过多时间。
 
 ## 7. 风险
 
-- **Triton / PyTorch 版本兼容**：优先在当前 4060 环境中验证 `torch` 与 `triton` 可用后再写 kernel；
-- **WSL2 内存**：24GB 主机内存要给 WSL 留余量，CPU pinned 缓存先控制在 2–4GB；
+- **Triton / PyTorch 版本兼容**：优先在当前 4060 环境中验证 `torch` 与 `triton` 可用后再写 kernel；WSL2 的 CUDA 透传需在 W3 开工前先跑通最小 Triton 样例；
+- **WSL2 内存**：24GB 主机内存要给 WSL 留余量，CPU pinned 缓存先控制在 2–4GB；Postgres/Redis 容器限制内存上限；
 - **笔记本 GPU 降频**：压测数据波动大，记录原始样本与相对提升，避免绝对数字误导；
-- **范围膨胀**：M3 的多 LoRA 批处理是核心卖点，训练平台和前端不能倒过来挤占时间。
+- **控制面范围膨胀**：M3 的多 LoRA 批处理是核心卖点，也是简历最硬的技术点；控制面要“完整但克制”，不做支付、复杂 RBAC、微服务拆分、完整前端；后端任务若超期，优先砍管理页面和 M6 增强项，不砍 M3；
+- **时间风险**：M3 的 Triton kernel 与 M5 的训练/worker 是两个最可能超期的点；M3 失败时可先保留 PyTorch 参考实现完成端到端链路，再回头补 Triton（但不能把“没写 kernel”宣传成已实现）；
+- **单机进程故障**：训练 worker 与 API 同机，训练时显存/内存与推理争抢；训练任务默认在推理服务之外调度（控制并发/QPS 或暂停服务），worker 崩溃通过租约恢复。
