@@ -16,7 +16,7 @@
 - [x] M3 适配器池 + Triton SGMV kernel + 引擎端到端多 LoRA 路由（见 [docs/results.md](docs/results.md)）
 - [x] M4 平台控制面：M4A 完成 FastAPI 控制面、租户/API Key/scope 鉴权、配额表 CRUD 与审计、adapter 注册/上下线与 `/v1/models`、非流式 `/v1/chat/completions`（接入引擎 worker）；M4B 完成 SSE 流式与取消/慢客户端策略、Redis Lua 限流/配额/结算、usage 流水、幂等、`/v1/usage`、`/metrics`
 - [x] M5 训练平台：数据集上传/校验/落盘、训练任务队列与 worker（`SKIP LOCKED` 领取、租约回收、心跳、重试、取消耗子进程树）、QLoRA/LoRA 训练入口、评测子进程与门禁、adapter 版本（见 [docs/results.md](docs/results.md)）
-- [ ] M6 稳定性与运维：故障注入、压测、配额对账重建、管理 CLI（可选简单管理页）
+- [x] M6 稳定性与运维：运维 CLI（租户/Key/配额/用量/任务/审计/ping/migrate）、配额对账与 CAS 修复（含孤儿 reservation 与 Redis 丢失计数后的懒重建）、只读运维面板 `/admin/ui`、API 并发压测脚本（见 [docs/results.md](docs/results.md)）；故障注入以真实 Postgres/Redis + fake worker 的测试覆盖为主
 
 详细数据模型、接口清单与 12 周排期见 [docs/design.md](docs/design.md) 第 4、6 节。
 
@@ -194,6 +194,47 @@ curl http://127.0.0.1:8000/metrics
 
 说明：训练/评测在子进程中执行，Windows 原生事件循环（psycopg 需要 `SelectorEventLoop`）不支持 `asyncio` 子进程，因此 worker 用 `subprocess.Popen` + 线程轮询/终止（Windows 用 `taskkill /F /T`，POSIX 用进程组 kill），兼顾两个平台。真实 QLoRA 训练需要 torch(CUDA)+peft+bitsandbytes+datasets，本机 `.venv` 未安装 peft/bitsandbytes，离线验收用 fake 训练/评测脚本覆盖 worker 全链路（租约/重试/取消/门禁/异常），真实 GPU 训练需在 WSL2/GPU 环境执行。
 
+### M6 验收（运维 CLI、配额对账、只读面板与压测）
+
+```bash
+# 1) 后端测试与 lint（测试库 loraserve_test + Redis db 15，会清空测试库）
+./.venv/Scripts/python.exe -m pytest tests/server -q
+./.venv/Scripts/python.exe -m pytest tests/test_api_load.py -q
+./.venv/Scripts/python.exe -m ruff check engine/server tests/server
+
+# 2) 管理 CLI（不依赖 API 进程/GPU，读同一份 LORASERVE_* 环境变量；输出 JSON，错误 JSON 到 stderr 且 exit 2）
+./.venv/Scripts/python.exe -m engine.server.cli ping
+./.venv/Scripts/python.exe -m engine.server.cli tenants
+./.venv/Scripts/python.exe -m engine.server.cli tenant-create --name acme --monthly-tokens 1000000 --rpm 60 --tpm 60000
+./.venv/Scripts/python.exe -m engine.server.cli key-create --tenant-id <tenant-id> --scopes inference,control
+./.venv/Scripts/python.exe -m engine.server.cli quota-set --tenant-id <tenant-id> --monthly-tokens 500000
+./.venv/Scripts/python.exe -m engine.server.cli usage --tenant-id <tenant-id> --group-by tenant
+./.venv/Scripts/python.exe -m engine.server.cli jobs --status RUNNING
+./.venv/Scripts/python.exe -m engine.server.cli audit --limit 20
+./.venv/Scripts/python.exe -m engine.server.cli key-revoke --key-id <key-id>
+
+# 3) 配额对账（只审计；加 --fix 用 CAS 修复 Redis 月度计数）
+./.venv/Scripts/python.exe -m engine.server.cli reconcile-quotas
+./.venv/Scripts/python.exe -m engine.server.cli reconcile-quotas --fix
+
+# 4) 启动服务后打开只读运维面板（浏览器输入 admin Key，key 只存 sessionStorage）
+#    http://127.0.0.1:8000/admin/ui
+
+# 5) API 并发压测（默认流式；--no-stream 切换非流式；报告 JSON，可 --output 落盘）
+./.venv/Scripts/python.exe benchmarks/api_load.py --base-url http://127.0.0.1:8000 \
+  --api-key $LORASERVE_API_KEY --requests 64 --concurrency 8 --max-tokens 32
+```
+
+已实现内容：
+
+- **运维 CLI**（`engine.server.cli`，`python -m engine.server.cli <command>`）：`tenants`、`tenant-create`、`keys`、`key-create`（明文只显示一次，stderr 提示）、`key-revoke`、`quota-set`、`usage`（`--from/--to/--group-by day|adapter|tenant`）、`jobs`（`--tenant-id/--status/--limit`）、`reconcile-quotas`（`--month YYYYMM`、`--fix`）、`audit`、`ping`、`migrate`。CLI 写操作记入 `audit_events`（`actor_key_id=NULL`，action 以 `cli.` 开头，可与 API 操作区分）。
+- **配额对账**（`engine.server.reconcile`）：`expected = 当月 usage_records 合计 + 未结算 reservation 合计`，`drift = Redis 月度计数 - expected`；只审计不改数据，`--fix` 通过 Lua CAS（仅当 Redis 当前值仍等于快照值才写入）修复，避免覆盖并发的 reserve/settle；报告 `ok/checked/drifted/repaired/tenants[]`（含每租户 `db_tokens/outstanding_tokens/expected_tokens/redis_tokens/drift_tokens/fixed/consistent`）；`--fix` 且实际修复数 > 0 时写 `cli.quota.reconcile` 审计事件。
+- **Redis 计数丢失的懒重建补强**（`engine.server.quota`）：月度计数不存在时重建值 = `usage_records` 合计 + 该租户当月未结算 reservation 合计（扫描 `ls:resv:*`），再 `SET NX` 后进入预扣，避免重建时抹掉在途请求的预扣。
+- **只读运维面板**：`GET /admin/ui`（`engine/server/static/admin.html`，无需鉴权，`Cache-Control: no-store`）读取 `/readyz`、`/admin/tenants`、`/admin/usage`、`/admin/jobs`、`/admin/audit`；无任何写操作，DOM 用 `textContent` 渲染；admin Key 仅存 `sessionStorage`。
+- **API 压测脚本**（`benchmarks/api_load.py`）：并发驱动 `/v1/chat/completions`（默认 SSE 流式），报告完成/失败数、RPS、输出 token/s、TTFT（最近秩 p50/p95/p99）与端到端延迟分位数、错误分类（HTTP 状态或 SSE error 事件）；报告不含 API key；全部失败时退出码 1。
+
+验收结果：`tests/server` **109 passed**（M5 的 98 项 + `test_m6.py` 11 项），`tests/test_api_load.py` **4 passed**，全量 `pytest` **206 passed, 7 skipped in 49.55s**（7 个 skip 为既有 GPU/Triton 用例）；改动文件的 `ruff check` 全部通过。未在本机对真实 GPU 推理服务跑压测数字，`benchmarks/api_load.py` 的网络与 SSE 解析逻辑用 `httpx.MockTransport` 覆盖；面板 HTML 经路由测试但未做真实浏览器端到端。
+
 ## 目录结构
 
 ```
@@ -237,19 +278,25 @@ loraserve/
 │     ├─ sse.py              # SSE 编码、StopSequenceFilter、token 编码缓存（M4B）
 │     ├─ worker.py           # 引擎线程桥接、SSE 流式与取消（M4A/M4B）
 │     ├─ datasets.py         # 数据集 JSONL 校验、sha256 与落盘（M5）
-│     └─ training_worker.py  # 训练任务领取/租约回收/心跳/子进程训练与评测/门禁（M5）
+│     ├─ training_worker.py  # 训练任务领取/租约回收/心跳/子进程训练与评测/门禁（M5）
+│     ├─ cli.py              # 运维 CLI：租户/Key/配额/用量/任务/对账/审计/ping/migrate（M6）
+│     ├─ reconcile.py        # Redis 月度计数 vs Postgres+reservation 对账与 CAS 修复（M6）
+│     └─ static/
+│        └─ admin.html       # 只读运维面板（M6，/admin/ui）
 ├─ training/
 │  ├─ dataset.py             # JSONL 读取、格式探测与 sft/dpo/tool_call 样本解析（M5）
 │  ├─ train_lora.py          # QLoRA/LoRA 训练入口（M5）
 │  └─ evaluate_lora.py       # adapter 评测与打分（M5）
 ├─ tests/
-│  ├─ server/                # 后端 API / DB / 配额 / SSE / 训练平台测试（M4/M5，需 Postgres + Redis）
-│  └─ test_worker.py         # 真实 EngineWorker / Engine.cancel 测试（M4B）
+│  ├─ server/                # 后端 API / DB / 配额 / SSE / 训练平台 / CLI / 对账测试（M4/M5/M6，需 Postgres + Redis）
+│  ├─ test_worker.py         # 真实 EngineWorker / Engine.cancel 测试（M4B）
+│  └─ test_api_load.py       # 压测脚本的 SSE 解析/统计/错误分类测试（M6，离线 MockTransport）
 ├─ benchmarks/
 │  ├─ baseline.py            # M0 HF 基线
 │  ├─ parity_check.py        # M1 真实模型 greedy 一致性验收
 │  ├─ throughput.py          # M2 串行 vs 连续批处理吞吐验收
-│  └─ lora_check.py          # M3 多 LoRA parity + 吞吐验收
+│  ├─ lora_check.py          # M3 多 LoRA parity + 吞吐验收
+│  └─ api_load.py            # API 并发压测：TTFT/延迟分位数、吞吐、错误分类（M6）
 └─ docs/
    ├─ design.md
    └─ results.md             # 里程碑实验与验收记录

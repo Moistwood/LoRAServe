@@ -225,7 +225,8 @@ delta[t, o] = scale * (X[t, :] @ A[s]^T) @ B[s]^T
 
 - 请求进入时估算 `prompt_tokens + max_tokens`，在 Redis 用一个 Lua 脚本原子完成：RPM 滑动窗口/令牌桶检查、月度 token 配额预扣、登记 reservation（带 TTL）；
 - 结束（成功/取消/异常）时 Lua 按实际用量结算：多退少补或补扣，并删除 reservation；随后在 DB 事务中插入 `usage_records`（`request_id` 唯一，重复结算返回已存在）；
-- Redis 是实时扣减的原子点，Postgres 是对账/查询的权威来源；Redis 重启/丢数据时从 `usage_records` 汇总重建当期计数，进程重启会取消进行中的请求并释放其 reservation；
+- Redis 是实时扣减的原子点，Postgres 是对账/查询的权威来源；Redis 重启/丢数据时从 `usage_records` 汇总重建当期计数（并叠加该租户当月未结算 reservation，避免抹掉在途请求的预扣），进程重启会取消进行中的请求并释放其 reservation；
+- 对账（M6）：`expected = 当月 usage_records 合计 + 未结算 reservation 合计`，`drift = Redis 计数 - expected`；CLI `reconcile-quotas [--fix]` 审计所有租户，`--fix` 用 Lua CAS（当前值仍等于快照才写入）修复，不覆盖并发的 reserve/settle，修复失败留待下次对账；
 - Redis 不可用时配额/限流 fail-closed（返回 503），避免超发；同时通过指标告警。
 
 **多租户与安全**
@@ -254,6 +255,15 @@ delta[t, o] = scale * (X[t, :] @ A[s]^T) @ B[s]^T
 - Postgres 16 + Redis 7 用 WSL2 内的 docker compose 启动（若机器不便装 Docker，则改为 WSL2 内原生安装，接口不变）；
 - Windows 原生 Python 环境保留用于纯 Python 单元测试与 M0 基线，不再承担 Triton 路径；
 - 配置全部走环境变量（`DATABASE_URL`、`REDIS_URL`、`LORASERVE_API_KEY_PEPPER` 等），仓库提供 `.env.example` 与 `docker-compose.yml`。
+
+### 4.6 运维：CLI、配额对账、只读面板与压测（M6）
+
+- **管理 CLI**（`python -m engine.server.cli <command>`）：直接连 Postgres/Redis（与 API 用同一份 `LORASERVE_*` 环境变量），不依赖 API 进程或 GPU。stdout 输出 JSON，用户/输入错误以 JSON 打到 stderr 并返回退出码 2。命令：`tenants`、`tenant-create`、`keys`、`key-create`（明文 key 只显示一次）、`key-revoke`、`quota-set`、`usage`、`jobs`、`reconcile-quotas`、`audit`、`ping`、`migrate`。CLI 写操作写 `audit_events`（`actor_key_id = NULL`，action 以 `cli.` 为前缀：`cli.tenant.create`、`cli.key.create`、`cli.key.revoke`、`cli.quota.set`、`cli.quota.reconcile`）。
+- **配额对账**（`engine.server.reconcile.reconcile_month(db, quota, *, now=None, fix=False)`）：`expected = DB 当月 usage_records 合计 + 未结算 reservation（ls:resv:*，按 tenant+month 汇总）`，`drift = Redis 月度计数（ls:usage:*） - expected`。租户集合 = 租户表 ∪ DB 本月用量租户 ∪ Redis 本月计数租户 ∪ 有在途 reservation 的租户；只审计不改数据，`--fix` 用 Lua CAS 把计数从快照值改为 expected（并发变更导致 CAS 失败则 `fixed=false`，报告 `ok=false`，可重跑），全部修复或本无漂移时 `ok=true`。
+- **只读运维面板**：`GET /admin/ui`（`engine/server/static/admin.html`，无需鉴权，`Cache-Control: no-store`）是纯静态页面，只读调用 `/readyz`、`/admin/tenants`、`/admin/usage`、`/admin/jobs`、`/admin/audit`；管理员在页面输入 admin key 后仅存 `sessionStorage`；无写操作，所有数据用 `textContent` 渲染以避免注入。
+- **API 压测**（`benchmarks/api_load.py`）：以 `--requests/--concurrency` 并发请求 `/v1/chat/completions`，默认 `stream=true`（解析 SSE：首个 content 记 TTFT、末尾 usage chunk 记 token 数；缺 usage 时回退为内容 chunk 数），`--no-stream` 走非流式；输出 JSON 含完成/失败数、RPS、输出 token/s、TTFT 与端到端延迟的 min/p50/p95/p99/max/mean（最近秩分位数）、错误分类（非 200 归 `HTTP <status>`，其余为错误文本截断）；报告不回显 API key；全部失败 exit 1。
+
+> 边界：M6 的"稳定性"以真实 Postgres/Redis + fake worker 的测试（Redis flush 后重建、对账漂移/在途 reservation/CAS 修复、CLI 与 API 联动）覆盖，未做独立故障注入框架；压测脚本未对真实 GPU 服务产出性能数字。
 
 ## 5. 正确性与性能验证
 

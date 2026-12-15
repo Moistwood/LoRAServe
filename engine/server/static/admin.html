@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LoraServe 运维面板</title>
+<style>
+  :root {
+    --bg: #f5f6f8; --card: #ffffff; --text: #1f2328; --muted: #667085;
+    --border: #dfe3e8; --accent: #2f6feb; --ok: #1a7f37; --bad: #cf222e;
+    --warn: #9a6700; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.5 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding: 18px 24px; background: var(--card); border-bottom: 1px solid var(--border);
+  }
+  h1 { font-size: 18px; margin: 0; font-weight: 600; }
+  h2 { font-size: 15px; margin: 0 0 10px; font-weight: 600; }
+  .tag {
+    font-size: 12px; font-weight: 500; color: var(--muted);
+    border: 1px solid var(--border); border-radius: 999px; padding: 1px 8px;
+    vertical-align: middle; margin-left: 6px;
+  }
+  .controls { display: flex; align-items: center; gap: 10px; }
+  .pill { font-size: 12px; padding: 2px 10px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+  .pill.ok { color: var(--ok); border-color: #b6e3c2; background: #eaf7ee; }
+  .pill.bad { color: var(--bad); border-color: #f5c2c7; background: #fdecee; }
+  .pill.warn { color: var(--warn); border-color: #f0d48a; background: #fdf5e3; }
+  main { padding: 20px 24px 48px; display: grid; gap: 20px; max-width: 1280px; margin: 0 auto; }
+  section { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; min-width: 0; }
+  #auth { margin: 20px 24px 0; max-width: 1232px; }
+  #auth .row { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+  #auth input { flex: 1 1 320px; font: 13px var(--mono); padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; }
+  .hint { color: var(--muted); font-size: 12px; margin: 8px 0 0; }
+  button {
+    font: inherit; padding: 7px 14px; border-radius: 6px; border: 1px solid var(--accent);
+    background: var(--accent); color: #fff; cursor: pointer;
+  }
+  button.secondary { background: #fff; color: var(--text); border-color: var(--border); }
+  button:disabled { opacity: .55; cursor: default; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; background: transparent; border: 0; padding: 0; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
+  .card .label { color: var(--muted); font-size: 12px; }
+  .card .value { font-size: 24px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; white-space: nowrap; }
+  tr:last-child td { border-bottom: 0; }
+  td.mono, .mono { font-family: var(--mono); font-size: 12px; word-break: break-all; }
+  td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .empty { color: var(--muted); text-align: center; padding: 18px; }
+  .st { font-size: 12px; padding: 1px 8px; border-radius: 999px; background: #eef1f4; color: var(--muted); white-space: nowrap; }
+  .st.ok { background: #eaf7ee; color: var(--ok); }
+  .st.bad { background: #fdecee; color: var(--bad); }
+  .st.warn { background: #fdf5e3; color: var(--warn); }
+  #error { color: var(--bad); background: #fdecee; border: 1px solid #f5c2c7; border-radius: 6px; padding: 10px 12px; margin: 0; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>LoraServe 运维面板<span class="tag">只读</span></h1>
+  <div class="controls">
+    <span id="status" class="pill">未连接</span>
+    <button id="refresh" type="button" disabled>刷新</button>
+  </div>
+</header>
+
+<section id="auth">
+  <label for="key">管理员 API Key（只保存在本标签页的 sessionStorage，不会写入服务端日志）</label>
+  <div class="row">
+    <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="ls_...">
+    <button id="connect" type="button">连接</button>
+    <button id="forget" type="button" class="secondary">清除</button>
+  </div>
+  <p class="hint">本页仅读取 /readyz、/admin/tenants、/admin/usage、/admin/jobs、/admin/audit。创建租户/Key、修改配额、取消任务等写操作请使用管理 API 或 <span class="mono">python -m engine.server.cli</span>。</p>
+</section>
+
+<main>
+  <p id="error" role="alert" hidden></p>
+
+  <section class="cards" aria-label="本月用量">
+    <div class="card"><div class="label">本月请求数</div><div class="value" id="m-requests">-</div></div>
+    <div class="card"><div class="label">本月 prompt tokens</div><div class="value" id="m-prompt">-</div></div>
+    <div class="card"><div class="label">本月 completion tokens</div><div class="value" id="m-completion">-</div></div>
+    <div class="card"><div class="label">本月总 tokens</div><div class="value" id="m-total">-</div></div>
+  </section>
+
+  <section>
+    <h2>租户与配额</h2>
+    <div class="table-wrap"><table id="t-tenants">
+      <thead><tr><th>名称</th><th>租户 ID</th><th>状态</th><th>月额度上限</th><th>本月已用</th><th>RPM</th><th>TPM</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+  </section>
+
+  <section>
+    <h2>训练任务（最近 50 条）</h2>
+    <div class="table-wrap"><table id="t-jobs">
+      <thead><tr><th>任务 ID</th><th>租户</th><th>适配器</th><th>状态</th><th>进度</th><th>错误</th><th>创建时间</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+  </section>
+
+  <section>
+    <h2>近期审计事件（最近 20 条）</h2>
+    <div class="table-wrap"><table id="t-audit">
+      <thead><tr><th>时间</th><th>动作</th><th>对象</th><th>操作者</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+  </section>
+</main>
+
+<script>
+(function () {
+  "use strict";
+  var STORAGE_KEY = "loraserve_admin_key";
+  var keyInput = document.getElementById("key");
+  var statusEl = document.getElementById("status");
+  var errorEl = document.getElementById("error");
+  var refreshBtn = document.getElementById("refresh");
+
+  function el(tag, text, className) {
+    var node = document.createElement(tag);
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    if (className) node.className = className;
+    return node;
+  }
+
+  function fmtNum(value) {
+    if (value === null || value === undefined) return "-";
+    var n = Number(value);
+    if (!isFinite(n)) return String(value);
+    return n.toLocaleString("zh-CN");
+  }
+
+  function fmtTime(value) {
+    if (!value) return "-";
+    var d = new Date(value);
+    if (isNaN(d.getTime())) return String(value);
+    return d.toLocaleString("zh-CN", { hour12: false });
+  }
+
+  function fmtLimit(value) {
+    if (value === null || value === undefined) return "-";
+    return Number(value) === 0 ? "不限" : fmtNum(value);
+  }
+
+  function setStatus(kind, text) {
+    statusEl.className = "pill" + (kind ? " " + kind : "");
+    statusEl.textContent = text;
+  }
+
+  function showError(message) {
+    errorEl.textContent = message;
+    errorEl.hidden = !message;
+  }
+
+  function fillTable(tableId, rows, columns) {
+    var tbody = document.querySelector("#" + tableId + " tbody");
+    while (tbody.firstChild) tbody.removeChild(tbody.firstChild);
+    if (!rows || rows.length === 0) {
+      var tr = el("tr");
+      var td = el("td", "暂无数据", "empty");
+      td.colSpan = columns.length;
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+    rows.forEach(function (row) {
+      var tr = el("tr");
+      columns.forEach(function (col) {
+        var value = row[col.key];
+        if (typeof col.render === "function") value = col.render(value, row);
+        var td = el("td");
+        if (col.className) td.className = col.className;
+        if (value instanceof Node) td.appendChild(value); else td.textContent = value === null || value === undefined ? "-" : String(value);
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    });
+  }
+
+  function badge(text) {
+    var span = el("span", text, "st");
+    var s = String(text || "").toUpperCase();
+    if (s === "READY" || s === "OK" || s === "ACTIVE" || s === "SUCCEEDED") span.className += " ok";
+    else if (s === "FAILED" || s === "CANCELLED" || s === "REVOKED" || s === "DOWN" || s === "SUSPENDED") span.className += " bad";
+    else if (s === "RUNNING" || s === "QUEUED" || s === "EVALUATING") span.className += " warn";
+    return span;
+  }
+
+  async function fetchJSON(path, key) {
+    var resp = await fetch(path, { headers: { "Authorization": "Bearer " + key } });
+    var text = await resp.text();
+    var data = null;
+    try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+    if (!resp.ok) {
+      var msg = data && data.error ? data.error.message : (text || resp.statusText);
+      var err = new Error(msg || ("HTTP " + resp.status));
+      err.status = resp.status;
+      throw err;
+    }
+    return data;
+  }
+
+  async function load() {
+    var key = keyInput.value.trim();
+    if (!key) { showError("请先输入管理员 API Key。"); return; }
+    showError("");
+    refreshBtn.disabled = true;
+    try {
+      var now = new Date();
+      var start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
+      var base = "";
+      var readyPromise = fetch(base + "/readyz", {}).then(function (resp) {
+        return resp.json().then(function (data) { return { ok: resp.ok, status: resp.status, data: data }; });
+      }).catch(function () { return { ok: false, status: 0, data: null }; });
+      var query = "?from=" + encodeURIComponent(start) + "&to=" + encodeURIComponent(now.toISOString()) + "&group_by=tenant";
+      var results = await Promise.all([
+        readyPromise,
+        fetchJSON(base + "/admin/tenants?limit=200", key),
+        fetchJSON(base + "/admin/usage" + query, key),
+        fetchJSON(base + "/admin/jobs?limit=50", key),
+        fetchJSON(base + "/admin/audit?limit=20", key)
+      ]);
+      var ready = results[0], tenants = results[1], usage = results[2], jobs = results[3], audit = results[4];
+
+      if (ready.ok) setStatus("ok", "已连接 · 服务就绪");
+      else if (ready.status === 503) setStatus("warn", "已连接 · 服务未就绪");
+      else setStatus("warn", "已连接 · readyz 不可用");
+
+      document.getElementById("m-requests").textContent = fmtNum(usage.requests);
+      document.getElementById("m-prompt").textContent = fmtNum(usage.prompt_tokens);
+      document.getElementById("m-completion").textContent = fmtNum(usage.completion_tokens);
+      document.getElementById("m-total").textContent = fmtNum(usage.total_tokens);
+
+      var usedByTenant = {};
+      (usage.groups || []).forEach(function (g) { usedByTenant[String(g.key)] = g.total_tokens; });
+
+      fillTable("t-tenants", tenants.tenants || [], [
+        { key: "name" },
+        { key: "id", className: "mono" },
+        { key: "status", render: function (v) { return badge(v); } },
+        { key: "quota", className: "num", render: function (q) { return q ? fmtLimit(q.monthly_token_limit) : "-"; } },
+        { key: "id", className: "num", render: function (id) { return fmtNum(usedByTenant[String(id)] || 0); } },
+        { key: "quota", className: "num", render: function (q) { return q ? fmtLimit(q.rpm_limit) : "-"; } },
+        { key: "quota", className: "num", render: function (q) { return q ? fmtLimit(q.tpm_limit) : "-"; } }
+      ]);
+
+      fillTable("t-jobs", jobs.jobs || [], [
+        { key: "id", className: "mono" },
+        { key: "tenant_name", render: function (v, row) { return v || row.tenant_id || "-"; } },
+        { key: "adapter_name" },
+        { key: "status", render: function (v) { return badge(v); } },
+        { key: "progress", className: "num", render: function (v) {
+            if (v === null || v === undefined) return "-";
+            if (typeof v === "object") return JSON.stringify(v);
+            return String(v);
+          } },
+        { key: "error", className: "mono" },
+        { key: "created_at", className: "num", render: function (v) { return fmtTime(v); } }
+      ]);
+
+      fillTable("t-audit", audit.events || [], [
+        { key: "created_at", className: "num", render: function (v) { return fmtTime(v); } },
+        { key: "action" },
+        { key: "target_type", render: function (v, row) {
+            var target = row.target_id ? String(row.target_id) : "";
+            if (row.metadata && row.metadata.key_prefix) target = row.metadata.key_prefix;
+            return v + (target ? ":" + target : "");
+          } },
+        { key: "actor_key_id", className: "mono", render: function (v) { return v || "cli/系统"; } }
+      ]);
+    } catch (e) {
+      if (e && e.status === 401) {
+        setStatus("bad", "认证失败");
+        showError("管理员 Key 无效或缺少 admin scope。");
+      } else {
+        setStatus("bad", "加载失败");
+        showError("加载失败：" + (e && e.message ? e.message : String(e)));
+      }
+    } finally {
+      refreshBtn.disabled = false;
+    }
+  }
+
+  document.getElementById("connect").addEventListener("click", function () {
+    var key = keyInput.value.trim();
+    if (key) { try { sessionStorage.setItem(STORAGE_KEY, key); } catch (e) {} }
+    load();
+  });
+
+  refreshBtn.addEventListener("click", load);
+
+  keyInput.addEventListener("keydown", function (ev) {
+    if (ev.key === "Enter") { ev.preventDefault(); document.getElementById("connect").click(); }
+  });
+
+  document.getElementById("forget").addEventListener("click", function () {
+    try { sessionStorage.removeItem(STORAGE_KEY); } catch (e) {}
+    keyInput.value = "";
+    showError("");
+    setStatus("", "未连接");
+    ["m-requests", "m-prompt", "m-completion", "m-total"].forEach(function (id) { document.getElementById(id).textContent = "-"; });
+    ["t-tenants", "t-jobs", "t-audit"].forEach(function (id) { fillTable(id, [], [1, 2, 3, 4, 5, 6, 7]); });
+  });
+
+  try {
+    var saved = sessionStorage.getItem(STORAGE_KEY);
+    if (saved) { keyInput.value = saved; load(); }
+  } catch (e) {}
+})();
+</script>
+</body>
+</html>

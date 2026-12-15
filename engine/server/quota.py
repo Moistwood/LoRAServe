@@ -160,6 +160,20 @@ redis.call('DEL', KEYS[1])
 return 1
 """
 
+_CAS_USAGE_SCRIPT = """
+-- KEYS: [1]=usage key
+-- ARGV: [1]=expected current value [2]=new value [3]=ttl_sec
+-- Compare-and-set so a reconciliation repair never clobbers a concurrent
+-- reserve/settle update.
+local current = tonumber(redis.call('GET', KEYS[1]) or '0')
+if current ~= tonumber(ARGV[1]) then
+  return 0
+end
+redis.call('SET', KEYS[1], ARGV[2], 'EX', tonumber(ARGV[3]))
+return 1
+"""
+
+
 
 def month_key(dt: datetime) -> str:
     """UTC ``YYYYMM`` key for the monthly token counter."""
@@ -241,8 +255,15 @@ class RedisQuota:
                         if db_usage_loader is not None
                         else 0
                     )
+                    # Reservations that are still in flight were not yet written
+                    # to usage_records; carry them over when rebuilding so they
+                    # are not lost by the rebuild.
+                    outstanding = await self._outstanding_amount(tenant_id, month)
                     await self._redis.set(  # type: ignore[attr-defined]
-                        u_key, int(stored), nx=True, ex=MONTH_COUNTER_TTL_SEC
+                        u_key,
+                        int(stored) + outstanding,
+                        nx=True,
+                        ex=MONTH_COUNTER_TTL_SEC,
                     )
 
             result = await self._redis.eval(  # type: ignore[attr-defined]
@@ -328,6 +349,84 @@ class RedisQuota:
         except (RedisError, OSError) as exc:
             raise QuotaBackendUnavailable(str(exc)) from exc
         return int(value or 0)
+
+    async def _outstanding_amount(self, tenant_id: str, month: str) -> int:
+        """Sum of in-flight reservation amounts for one tenant/month."""
+        total = 0
+        try:
+            async for key in self._redis.scan_iter(  # type: ignore[attr-defined]
+                match=f"{RESV_PREFIX}*", count=100
+            ):
+                data = await self._redis.hmget(  # type: ignore[attr-defined]
+                    key, "tenant_id", "month_key", "amount"
+                )
+                if data[0] == tenant_id and data[1] == month and data[2] is not None:
+                    total += int(data[2])
+        except (RedisError, OSError) as exc:
+            raise QuotaBackendUnavailable(str(exc)) from exc
+        return total
+
+    async def outstanding_reservations(self) -> dict[tuple[str, str], int]:
+        """Aggregate in-flight reservations: ``{(tenant_id, month): tokens}``."""
+        totals: dict[tuple[str, str], int] = {}
+        try:
+            async for key in self._redis.scan_iter(  # type: ignore[attr-defined]
+                match=f"{RESV_PREFIX}*", count=100
+            ):
+                data = await self._redis.hmget(  # type: ignore[attr-defined]
+                    key, "tenant_id", "month_key", "amount"
+                )
+                if data[0] and data[1] and data[2] is not None:
+                    pair = (str(data[0]), str(data[1]))
+                    totals[pair] = totals.get(pair, 0) + int(data[2])
+        except (RedisError, OSError) as exc:
+            raise QuotaBackendUnavailable(str(exc)) from exc
+        return totals
+
+    async def snapshot_monthly_usage(self, month: str) -> dict[str, int]:
+        """Return every Redis monthly counter for ``month``: ``{tenant_id: tokens}``."""
+        values: dict[str, int] = {}
+        suffix = f":{month}"
+        try:
+            async for key in self._redis.scan_iter(  # type: ignore[attr-defined]
+                match=f"{USAGE_PREFIX}*{suffix}", count=100
+            ):
+                key = str(key)
+                if not key.endswith(suffix):
+                    continue
+                raw = await self._redis.get(key)  # type: ignore[attr-defined]
+                tenant = key[len(USAGE_PREFIX): -len(suffix)]
+                values[tenant] = int(raw or 0)
+        except (RedisError, OSError) as exc:
+            raise QuotaBackendUnavailable(str(exc)) from exc
+        return values
+
+    async def cas_monthly_usage(
+        self,
+        tenant_id: str,
+        *,
+        expected: int,
+        value: int,
+        now: datetime | None = None,
+    ) -> bool:
+        """Set the monthly counter only if it still equals ``expected``.
+
+        Returns ``True`` when repaired, ``False`` when a concurrent update
+        changed the counter first (caller should re-read and retry).
+        """
+        now = now or datetime.now(timezone.utc)
+        try:
+            result = await self._redis.eval(  # type: ignore[attr-defined]
+                _CAS_USAGE_SCRIPT,
+                1,
+                usage_key(tenant_id, month_key(now)),
+                int(expected),
+                int(value),
+                MONTH_COUNTER_TTL_SEC,
+            )
+        except (RedisError, OSError) as exc:
+            raise QuotaBackendUnavailable(str(exc)) from exc
+        return bool(int(result))
 
 
 # ------------------------------------------------------------- idempotency

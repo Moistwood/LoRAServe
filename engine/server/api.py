@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, Query, Request, UploadFile
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from starlette.datastructures import MutableHeaders
 
 from engine.cache.adapter_pool import AdapterNotFoundError, AdapterPoolFullError
@@ -70,6 +70,9 @@ from engine.server.worker import (
     build_engine,
 )
 from engine.types import SamplingParams
+
+_ADMIN_UI_PATH = Path(__file__).with_name("static") / "admin.html"
+
 
 logger = logging.getLogger("loraserve.api")
 
@@ -614,6 +617,14 @@ def create_app(
         return Response(
             content=body,
             media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
+
+    # ---------------------------------------------------- admin: read-only page
+    @app.get("/admin/ui", include_in_schema=False)
+    async def admin_ui():
+        return HTMLResponse(
+            _ADMIN_UI_PATH.read_text(encoding="utf-8"),
+            headers={"Cache-Control": "no-store"},
         )
 
     # ------------------------------------------------------------ admin: tenants

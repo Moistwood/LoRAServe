@@ -214,3 +214,43 @@ lora 相对 base 为 0.77×；开销主要来自每 token 的 LoRA 路由与额�
 - **跨平台子进程实现**：Windows 上 psycopg 的异步访问要求 `WindowsSelectorEventLoopPolicy`，该事件循环不支持 `asyncio.create_subprocess_exec`（`NotImplementedError`），因此 worker 统一改用 `subprocess.Popen` + `asyncio.to_thread` 轮询 `proc.wait(timeout=poll_interval)`（`TimeoutExpired` 视为仍在运行），取消/超时/心跳丢失时在 `timeout` 内调用 `_terminate_process` 杀进程树；`tests/test_worker.py` 的慢客户端用例也在修复后稳定通过（用 `max_model_len=256` 时需要 ≥128 个 KV block，否则引擎按 OOM 报错；消费端每 50ms 取一次才能稳定触发 size-1 token 队列溢出）。
 
 说明：以上 M5 结果基于 fake 训练/评测脚本与真实 Postgres/Redis；未验证 GPU 上的真实 QLoRA 训练收敛、PEFT 权重导出格式与 `training/evaluate_lora.py` 的真实 loss 打分（代码已按 `training/dataset.py` 的 sft/dpo/tool_call 解析实现，但依赖 peft/bitsandbytes 的部分需在 GPU 环境安装后复跑）。
+
+---
+
+## M6：运维 CLI、配额对账重建、只读运维面板与 API 压测
+
+环境同 M4B/M5：Windows 11 + `.venv`（Python 3.12），Postgres 16（Docker，测试库 `loraserve_test`），Redis（db 15 用于测试），fake worker / fake 训练脚本；本轮未在真实 GPU 服务上跑压测。
+
+执行命令：
+
+```bash
+./.venv/Scripts/python.exe -m pytest tests/server -q
+./.venv/Scripts/python.exe -m pytest tests/test_api_load.py -q
+./.venv/Scripts/python.exe -m pytest -q
+./.venv/Scripts/python.exe -m ruff check engine/server/cli.py engine/server/reconcile.py engine/server/quota.py engine/server/db.py engine/server/api.py engine/server/static tests/server/test_m6.py tests/test_api_load.py benchmarks/api_load.py
+```
+
+测试结果：`tests/server` **109 passed in 31.00s**（M5 的 98 项 + `test_m6.py` 11 项），`tests/test_api_load.py` **4 passed in 0.35s**，全量 `pytest` **206 passed, 7 skipped in 49.55s**（7 个 skip 为既有 GPU/Triton 用例）；M6 新增/改动文件 `ruff check` 全部通过（仓库其余既有 GPU 代码的 lint 告警未在本轮处理）。
+
+本轮交付的新增模块：
+
+- `engine/server/reconcile.py`：`reconcile_month(db, quota, *, now=None, fix=False) -> ReconcileReport`（数据结构 `TenantQuotaCheck`/`ReconcileReport`）；租户集合覆盖租户表、DB 当月用量租户、Redis 当月计数租户、有在途 reservation 的租户；`expected = DB usage_records 当月合计 + 未结算 reservation 合计`；`--fix` 通过 Lua CAS 修复，CLI 在修复数 > 0 时写 `cli.quota.reconcile` 审计。
+- `engine/server/cli.py`：`python -m engine.server.cli` 子命令 `tenants / tenant-create / keys / key-create / key-revoke / quota-set / usage / jobs / reconcile-quotas / audit / ping / migrate`；JSON stdout、错误 JSON stderr、退出码 2；`key-create` 明文 key 只输出一次；检测到 `LORASERVE_API_KEY_PEPPER` 为占位默认值时在 stderr 警告。
+- `engine/server/static/admin.html`：`GET /admin/ui` 只读运维面板（`Cache-Control: no-store`，无写操作，key 仅存 `sessionStorage`，DOM 用 `textContent`）。
+- `benchmarks/api_load.py`：并发压测脚本（流式/非流式，TTFT/延迟分位数、吞吐、错误分类，JSON 报告不回显 key，全失败 exit 1）。
+- `quota.py` M6：懒重建时把当月未结算 reservation 叠加进重建值，再 `SET NX` 后进入预扣；新增 `outstanding_reservations()`（汇总 `ls:resv:*` 为 `{(tenant_id, month): tokens}`）、`snapshot_monthly_usage(month)`（扫描 `ls:usage:*:<month>` 得到 Redis 当月各租户计数）、`cas_monthly_usage(tenant_id, expected, value)`（Lua 脚本 `_CAS_USAGE_SCRIPT`，仅当当前值仍等于 `expected` 才写入）。
+- `db.py` M6：新增 `list_api_keys(tenant_id=None)`（只返回 key 元数据，不含 hash/明文，供 CLI `keys`）与 `usage_totals_by_tenant(start, end)`（对账用的租户维度当月合计）；CLI/对账的其余数据访问复用 M5 已有查询。
+
+M6 测试覆盖：
+
+- **对账与重建**（5 项）：漂移检测与契约字段；`--fix` CAS 修复后再次对账无漂移；在途 reservation 计入 expected 且修复后结算不重复扣减；Redis 存在未知租户（ghost）时报告并修复归零；配额懒重建保留在途 reservation（两个租户交错 settle 后计数正确）。
+- **CLI**（4 项）：tenant/key/quota/usage/jobs/revoke/audit 全流程，CLI 新签发的 key 能直接调用 API，被 revoke 的 key 返回 401，写操作留下 `cli.*` 审计且 `actor_key_id=NULL`；`reconcile-quotas --fix` 命令及二次运行不重复写审计；`ping` 与输入错误（未知 scope、缺失 quota 参数、`from>to`）的错误信息与退出码；`main` 经环境变量读取配置，成功 JSON 走 stdout、错误 JSON 走 stderr、退出码 0/2。
+- **只读面板**（1 项）：`/admin/ui` 无需鉴权、`text/html`、`Cache-Control: no-store`，页面包含各只读 API、key placeholder、`sessionStorage` 且不含 `localStorage`/`DELETE`/`PATCH`。
+- **Redis 丢失恢复**（1 项）：通过真实 API 请求扣减后 `flushdb`，配额收紧到已用量，下一次请求被重建后的计数拒绝（429 `quota_exceeded`），且不会重复调用引擎；`ls:usage` 计数等于 DB 用量。
+- **压测脚本**（4 项）：分位数/汇总辅助函数；MockTransport 流式 SSE（首个 content 记录 TTFT、usage chunk 统计 token、请求路径/鉴权/body 校验）；非流式 429/500 错误分类；SSE `error` 事件与空流错误文本。
+
+说明与边界：
+
+- 管理 CLI 与只读面板未做真实浏览器端到端验证（面板仅经路由/HTML 断言），管理员 key 的输入与前端调用逻辑基于 `fetch` + 既有 `/admin/*` 接口。
+- `benchmarks/api_load.py` 的并发与 SSE 解析逻辑用 `httpx.MockTransport` 覆盖，未对本机真实 GPU 推理进程产出吞吐/TTFT 数字；真实测量需在 GPU 环境启动 API 后按 README 命令运行。
+- 对账 `--fix` 采用 CAS（若期间发生 reserve/settle 使当前值偏离快照则放弃本次修复并报告 `ok=false`），可安全重跑，不会覆盖并发扣减。

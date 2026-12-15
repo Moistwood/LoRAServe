@@ -238,6 +238,19 @@ class Database:
             )
             return await cur.fetchone()
 
+    async def list_api_keys(
+        self, tenant_id: uuid.UUID | None = None
+    ) -> list[dict[str, Any]]:
+        """List key metadata (never hashes or plaintext), newest first."""
+        async with self.connection() as conn:
+            cur = await conn.execute(
+                f"SELECT {API_KEY_COLUMNS} FROM api_keys "
+                "WHERE (%s::uuid IS NULL OR tenant_id = %s::uuid) "
+                "ORDER BY created_at DESC, id DESC",
+                (tenant_id, tenant_id),
+            )
+            return list(await cur.fetchall())
+
     # ----------------------------------------------------------------- adapters
     async def create_adapter(
         self,
@@ -475,6 +488,20 @@ class Database:
             )
             row = await cur.fetchone()
             return int(row["total"]) if row else 0
+
+    async def usage_totals_by_tenant(self, start: str, end: str) -> dict[str, int]:
+        """Sum ``total_tokens`` per tenant in [start, end) for quota reconciliation."""
+        async with self.connection() as conn:
+            cur = await conn.execute(
+                "SELECT tenant_id::text AS tenant_id, "
+                "COALESCE(SUM(total_tokens), 0)::bigint AS total "
+                "FROM usage_records "
+                "WHERE created_at >= %s::timestamptz AND created_at < %s::timestamptz "
+                "GROUP BY tenant_id",
+                (start, end),
+            )
+            rows = list(await cur.fetchall())
+        return {str(row["tenant_id"]): int(row["total"]) for row in rows}
 
     async def query_usage(
         self,
