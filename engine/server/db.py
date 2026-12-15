@@ -389,3 +389,132 @@ class Database:
                 (tenant_id, tenant_id, limit),
             )
             return list(await cur.fetchall())
+
+    # -------------------------------------------------------------------- usage
+    async def add_usage_record(
+        self,
+        *,
+        request_id: str,
+        tenant_id: str,
+        adapter_id: str | None,
+        model: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        total_tokens: int,
+        stream: bool,
+        status: str,
+        queue_ms: float | None = None,
+        prefill_ms: float | None = None,
+        decode_ms: float | None = None,
+        total_ms: float | None = None,
+    ) -> dict[str, Any]:
+        """Insert one usage record; duplicate ``request_id`` is a no-op.
+
+        Returns the stored row (the existing one on conflict).
+        """
+        async with self.connection() as conn:
+            cur = await conn.execute(
+                "INSERT INTO usage_records "
+                "(id, request_id, tenant_id, adapter_id, model, prompt_tokens, "
+                "completion_tokens, total_tokens, stream, status, queue_ms, "
+                "prefill_ms, decode_ms, total_ms) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                "ON CONFLICT (request_id) DO NOTHING RETURNING *",
+                (
+                    uuid.uuid4(),
+                    request_id,
+                    tenant_id,
+                    adapter_id,
+                    model,
+                    int(prompt_tokens),
+                    int(completion_tokens),
+                    int(total_tokens),
+                    bool(stream),
+                    status,
+                    queue_ms,
+                    prefill_ms,
+                    decode_ms,
+                    total_ms,
+                ),
+            )
+            row = await cur.fetchone()
+            if row is not None:
+                return row
+            cur = await conn.execute(
+                "SELECT * FROM usage_records WHERE request_id = %s", (request_id,)
+            )
+            existing = await cur.fetchone()
+            assert existing is not None
+            return existing
+
+    async def sum_usage_for_month(
+        self, tenant_id: str, start: str, end: str
+    ) -> int:
+        """Sum ``total_tokens`` for one tenant in [start, end)."""
+        async with self.connection() as conn:
+            cur = await conn.execute(
+                "SELECT COALESCE(SUM(total_tokens), 0)::bigint AS total "
+                "FROM usage_records WHERE tenant_id = %s::uuid "
+                "AND created_at >= %s::timestamptz AND created_at < %s::timestamptz",
+                (tenant_id, start, end),
+            )
+            row = await cur.fetchone()
+            return int(row["total"]) if row else 0
+
+    async def query_usage(
+        self,
+        *,
+        start: str,
+        end: str,
+        tenant_id: str | None = None,
+        group_by: str = "day",
+    ) -> dict[str, Any]:
+        """Aggregate usage records in [start, end) with optional grouping."""
+        group_columns = {
+            "day": "to_char(date_trunc('day', created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD')",
+            "adapter": "COALESCE(adapter_id::text, 'base')",
+            "tenant": "tenant_id::text",
+        }
+        if group_by not in group_columns:
+            raise ValueError(f"unsupported group_by: {group_by}")
+        group_expr = group_columns[group_by]
+        where = (
+            "WHERE created_at >= %s::timestamptz AND created_at <= %s::timestamptz "
+            "AND (%s::uuid IS NULL OR tenant_id = %s::uuid)"
+        )
+        params = (start, end, tenant_id, tenant_id)
+        async with self.connection() as conn:
+            cur = await conn.execute(
+                "SELECT COUNT(*)::bigint AS requests, "
+                "COALESCE(SUM(prompt_tokens), 0)::bigint AS prompt_tokens, "
+                "COALESCE(SUM(completion_tokens), 0)::bigint AS completion_tokens, "
+                "COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens "
+                f"FROM usage_records {where}",
+                params,
+            )
+            totals = await cur.fetchone()
+            cur = await conn.execute(
+                f"SELECT {group_expr} AS key, COUNT(*)::bigint AS requests, "
+                "COALESCE(SUM(prompt_tokens), 0)::bigint AS prompt_tokens, "
+                "COALESCE(SUM(completion_tokens), 0)::bigint AS completion_tokens, "
+                "COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens "
+                f"FROM usage_records {where} GROUP BY 1 ORDER BY 1",
+                params,
+            )
+            groups = list(await cur.fetchall())
+        return {
+            "requests": int(totals["requests"]),
+            "prompt_tokens": int(totals["prompt_tokens"]),
+            "completion_tokens": int(totals["completion_tokens"]),
+            "total_tokens": int(totals["total_tokens"]),
+            "groups": [
+                {
+                    "key": group["key"],
+                    "requests": int(group["requests"]),
+                    "prompt_tokens": int(group["prompt_tokens"]),
+                    "completion_tokens": int(group["completion_tokens"]),
+                    "total_tokens": int(group["total_tokens"]),
+                }
+                for group in groups
+            ],
+        }

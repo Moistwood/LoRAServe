@@ -152,3 +152,34 @@ lora 相对 base 为 0.77×；开销主要来自每 token 的 LoRA 路由与额�
 - 错误信封：统一 `{"error": {"message", "type", "code", "request_id"}}` + `x-request-id` 响应头；404/405/422 均转换为统一格式。
 
 说明：本阶段 Redis 尚未接入（M4B 的限流/配额/取消/用量流水依赖它），因此 `docker-compose.yml` 虽已包含 Redis 服务，但服务进程当前只连接 Postgres。
+
+## M4B：SSE 流式、配额限流、用量与可观测性
+
+环境：Windows 原生 `.venv`（Python 3.12，FastAPI 0.168.1 / httpx 0.29.0 / redis-py 8.2.1 / psycopg 3.3.10 / pytest 9.2.0 / ruff 0.17.7）+ WSL2 Docker 中的 Postgres 16 与 Redis 7（`localhost:5432` / `localhost:6379`）；测试库 `loraserve_test`、Redis db 15，每个用例清空。
+
+```bash
+# 后端测试与 lint
+./.venv/Scripts/python.exe -m pytest tests/server -q
+./.venv/Scripts/python.exe -m ruff check engine/server tests/server tests/test_worker.py
+
+# 全量测试
+./.venv/Scripts/python.exe -m pytest -q
+```
+
+结果：
+
+- `tests/server`：**79 passed**（在 M4A 的 39 项基础上新增 40 项：`test_m4b.py` 22 项、`test_quota.py` 18 项）。
+- `tests/test_worker.py`：**5 passed**（基于真实 `Engine` 的 worker 测试：非流式提交与快照、流式 token/done、取消、慢客户端，以及 `Engine.cancel` 的资源释放）。
+- 全量 `pytest`：**172 passed, 7 skipped**（7 个 skip 为既有的 GPU/Triton 用例）。
+- `ruff check engine/server tests/server tests/test_worker.py`：`All checks passed!`
+
+覆盖内容：
+
+- **SSE 流式**：`stream=true` 返回 `text/event-stream`，依次为首个 `delta.role` chunk、内容 chunk、带 `finish_reason` 的结束 chunk、`data: [DONE]`；`stream_options.include_usage=true` 仅在最后一个内容 chunk 附带 usage（prompt/completion/total），`stream=false` 携带 `stream_options` 返回 400。
+- **stop 过滤**：支持最多 4 条、每条 ≤64 字符；`StopSequenceFilter` 跨 chunk 保留最长后缀做 hold-back，命中后立即截断并发出 `finish_reason=stop`，未命中时在 done 时 flush 残留；多条 stop 同时命中时取文本中最早出现者。非流式路径同样截断并置 `finish_reason=stop`。
+- **取消与慢客户端**：客户端断开（直接 ASGI 调用在首个 body chunk 后返回 `http.disconnect` 模拟）会取消引擎序列（`cancel_reasons == ["client_disconnect"]`），后台协程继续 drain worker 直到 done，并按实际 token 记 `usage_records(status=cancelled)` 和结算配额；慢客户端（token 队列满 256）由 worker 发 `slow_client` 错误事件并取消序列，不阻塞引擎线程，同样后台结算。真实 `EngineWorker` 的流式/取消/慢客户端与 `Engine.cancel`（释放 KV blocks 与 adapter 槽位）由 `tests/test_worker.py` 直接覆盖。流中途引擎异常会输出 SSE error 事件后跟 `[DONE]`，并记 `status=failed`。
+- **限流与配额（Redis Lua 单脚本原子）**：请求进入时按 `prompt_tokens + max_tokens` 预扣；RPM 滑动窗口、TPM 令牌桶按 60s 窗口/速率补充、月度配额按月计数；结束时按实际 `prompt+completion` 结算（多退少补，只扣一次），并在异常/取消路径调用 refund/abort；启动时回收超过 TTL 的孤儿 reservation 并退款；月度计数可从 `usage_records` 重建。超限返回 429 `quota_exceeded` + `Retry-After`；Redis 不可用时 fail-closed 返回 503 `quota_backend_unavailable`，拒绝可通过 `loraserve_http_requests_total{status="429"|"503"}` 观测。
+- **用量与幂等**：`usage_records` 以 `request_id` 唯一约束幂等写入；`GET /v1/usage`（inference scope，强制带租户）与 `GET /admin/usage`（admin scope，可跨租户/按 `tenant` 分组）支持 `from/to/group_by=day|adapter|tenant`；`client_request_id` 非流式响应重放、流式 SSE 响应重放、进行中请求返回 409、失败后清理幂等记录可重试；跨租户隔离。
+- **可观测性**：`GET /metrics` 输出 Prometheus 文本格式（HTTP 请求数/耗时、推理请求数与 token、`loraserve_redis_up`/`loraserve_db_up`/`loraserve_engine_running` 状态、引擎 KV blocks/序列数、worker 完成/取消/失败与 token 计数）；`GET /readyz` 聚合 DB、Redis 与引擎线程探活，任一不可用返回 503 并给出各项状态。
+
+说明：Redis 不可用时配额与限流按 fail-closed 返回 503；测试中通过注入 BrokenRedis 覆盖该分支。

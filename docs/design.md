@@ -210,7 +210,7 @@ delta[t, o] = scale * (X[t, :] @ A[s]^T) @ B[s]^T
 
 - `GET /healthz`（进程存活）、`GET /readyz`（DB/Redis/引擎就绪）、`GET /metrics`（Prometheus）。
 
-> 实现状态（M4A）：已实现 `POST /v1/chat/completions`（非流式）、`GET /v1/models`、`POST/GET /v1/adapters`、`GET /v1/adapters/{id}`、`GET /v1/adapters/{id}/evaluations`（返回空列表占位）、`POST /v1/adapters/{id}/activate|deactivate`、`/admin/tenants*`、`/admin/keys/{id}`、`/admin/audit`、`/healthz`、`/readyz`（DB + 引擎线程；Redis 在 M4B 接入），以及 `python -m engine.server.migrate|bootstrap`。`stream=true`、`stream_options`、`stop`（非空）、`client_request_id` 在 M4A 明确返回 `400 unsupported_parameter`，由 M4B 实现。`/v1/usage`、`/admin/usage`、`/admin/jobs`、`/metrics`、datasets 与 fine_tuning 接口分别在 M4B/M5 实现。
+> 实现状态（M4B）：在 M4A 基础上已实现 `stream=true` SSE（含 `stream_options.include_usage`、`stop` 跨 chunk 序列过滤）、客户端断开与慢客户端取消（按实际 token 结算并记 `CANCELLED`）、`client_request_id` 幂等（已完成响应重放 / 进行中 409 / 失败清理）、Redis Lua 原子限流与配额预扣/结算/孤儿 reservation 回收、`GET /v1/usage`、`GET /admin/usage`、`GET /metrics`，以及 `readyz` 的 DB + Redis + 引擎探活。`/admin/jobs`、datasets、fine_tuning 与 `/v1/adapters/{id}/evaluations` 的真实数据在 M5 实现。
 
 ### 4.4 关键流程与一致性设计
 
@@ -286,7 +286,7 @@ delta[t, o] = scale * (X[t, :] @ A[s]^T) @ B[s]^T
 | M1 | 朴素引擎 + BlockManager | HF greedy 一致；BlockManager 测试通过（已完成，真实模型验收 `benchmarks/parity_check.py`） |
 | M2 | 连续批处理 + 分块 Prefill + 调度循环 | 吞吐优于串行；压测脚本可复跑 |
 | M3 | AdapterPool + SGMV（Triton kernel） | 混合适配器正确性通过；相对按适配器串行有吞吐提升 |
-| M4 | **平台控制面**：FastAPI + Postgres + Redis；租户/API Key/scope；模型与 adapter 注册；推理 API + SSE + 取消；限流 + 配额 + 用量流水；指标 | 多租户并发流式稳定；断连取消零泄漏；重复请求幂等；并发下配额不超发（M4A 已完成：控制面 + 鉴权 + 租户/Key/配额表 + adapter 注册与上下线 + `/v1/models` + 非流式 `/v1/chat/completions` + 首个 admin Key bootstrap；M4B 待做：SSE/取消/Redis 限流配额/usage/幂等/`/v1/usage`/`/metrics`） |
+| M4 | **平台控制面**：FastAPI + Postgres + Redis；租户/API Key/scope；模型与 adapter 注册；推理 API + SSE + 取消；限流 + 配额 + 用量流水；指标 | 多租户并发流式稳定；断连取消零泄漏；重复请求幂等；并发下配额不超发（M4A 已完成控制面/鉴权/租户 Key 配额/adapter 注册与上下线/`/v1/models`/非流式 chat；M4B 已完成 SSE/取消/慢客户端/Redis 限流配额结算/usage/幂等/`/v1/usage`/`/metrics`） |
 | M5 | **训练平台**：数据集上传、训练任务队列/worker/重试/取消、QLoRA 训练、adapter 版本、评测门禁 | 训练出的 adapter 通过评测后可被 API 调用；worker 崩溃可恢复；未通过评测不可上线 |
 | M6 | 稳定性与运维：故障注入、压测、对账重建、管理 CLI、可选简单管理页、前缀缓存/公平调度/CUDA C++ 等 | 压测与恢复测试通过；数据可对账；按余力追加 |
 
@@ -299,7 +299,7 @@ delta[t, o] = scale * (X[t, :] @ A[s]^T) @ B[s]^T
 | W1–2 | M2 连续批处理 + 分块 Prefill + 调度器 | 调度器/抢占测试、请求级与 batch 级 greedy 一致性、压测脚本与对比数据 |
 | W3–4 | M3 AdapterPool + Triton SGMV | 在 WSL2 中验证 CUDA/Triton，多 LoRA 混合 batch 与逐个 HF+PEFT 输出一致，测加速比 |
 | W5–6 | M4A 控制面地基 + 非流式推理（已完成） | FastAPI 工程结构、WSL2 Postgres/Redis（docker compose）、鉴权/租户/Key、模型与 adapter 注册、`/v1/chat/completions` 非流式接入引擎、迁移脚本 |
-| W7 | M4B 流式与配额（进行中） | SSE、取消、慢客户端策略、Redis Lua 限流/配额/结算、usage 落库、幂等、`/metrics`、后端测试 |
+| W7 | M4B 流式与配额（已完成） | SSE、取消、慢客户端策略、Redis Lua 限流/配额/结算、usage 落库、幂等、`/metrics`、后端测试 |
 | W8–9 | M5 训练平台 | 数据集上传、任务表 + worker（SKIP LOCKED/租约/重试/取消）、QLoRA 训练子进程、adapter 版本、评测门禁、端到端“训练→评测→上线→推理” |
 | W10 | 集成与压测 | 并发压测（流式/非流式/混合 adapter）、故障注入（Redis 挂、worker kill、客户端断连、OOM）、配额对账测试、性能结果 |
 | W11 | 文档与演示 | 更新 README/design/results、`.env.example`、docker-compose、演示脚本、管理 CLI、面试要点梳理 |

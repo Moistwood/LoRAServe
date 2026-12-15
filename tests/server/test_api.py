@@ -82,7 +82,12 @@ async def test_healthz_and_readyz(client: httpx.AsyncClient):
 
     resp = await client.get("/readyz")
     assert resp.status_code == 200
-    assert resp.json() == {"status": "ready", "database": "ok", "engine": "ok"}
+    assert resp.json() == {
+        "status": "ready",
+        "database": "ok",
+        "redis": "ok",
+        "engine": "ok",
+    }
 
 
 async def test_readyz_reports_engine_down(client: httpx.AsyncClient):
@@ -633,25 +638,27 @@ async def test_chat_context_length_exceeded(
     assert client.worker.calls == []
 
 
-async def test_chat_rejects_parameters_deferred_to_m4b(
+async def test_chat_m4b_parameter_validation(
     client: httpx.AsyncClient, admin_headers: dict[str, str]
 ):
     tenant = await create_tenant(client, admin_headers)
     infer, _ = await create_key(client, admin_headers, tenant["id"], ["inference"])
-    for override in (
-        {"stream": True},
-        {"stream_options": {"include_usage": True}},
-        {"client_request_id": "abc"},
-        {"stop": ["END"]},
-        {"stop": "END"},
-    ):
+    bad_overrides = (
+        {"stream_options": {"include_usage": True}},  # requires stream=true
+        {"stream": True, "stream_options": {"include_usage": "yes"}},
+        {"stream": True, "stream_options": {"other": 1}},
+        {"stop": ["a", "b", "c", "d", "e"]},  # too many stop sequences
+        {"stop": [""]},
+        {"stop": [123]},
+        {"client_request_id": "has spaces"},
+        {"client_request_id": "x" * 129},
+    )
+    for override in bad_overrides:
         resp = await client.post(
             "/v1/chat/completions", json=chat_body(**override), headers=infer
         )
         assert resp.status_code == 400, override
-        err = resp.json()["error"]
-        assert err["code"] == "unsupported_parameter"
-        assert err["type"] == "invalid_request_error"
+        assert resp.json()["error"]["code"] == "invalid_request"
     assert client.worker.calls == []
 
     # empty stop list and stream=False are accepted
@@ -660,6 +667,12 @@ async def test_chat_rejects_parameters_deferred_to_m4b(
     )
     assert resp.status_code == 200
     assert len(client.worker.calls) == 1
+
+    # a single stop string is normalized to a list
+    resp = await client.post(
+        "/v1/chat/completions", json=chat_body(stop="END"), headers=infer
+    )
+    assert resp.status_code == 200
 
 
 async def test_chat_validation_errors(

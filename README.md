@@ -14,7 +14,7 @@
 - [x] M1 朴素推理引擎 + 分页 KV Cache + HF 一致性测试（`benchmarks/parity_check.py` 用于真实模型验收）
 - [x] M2 连续批处理 + 分块 Prefill + 调度循环（见 [docs/results.md](docs/results.md)）
 - [x] M3 适配器池 + Triton SGMV kernel + 引擎端到端多 LoRA 路由（见 [docs/results.md](docs/results.md)）
-- [ ] M4 平台控制面（进行中）：M4A 已完成 FastAPI 控制面、租户/API Key/scope 鉴权、配额表 CRUD 与审计、adapter 注册/上下线与 `/v1/models`、非流式 `/v1/chat/completions`（接入引擎 worker）；M4B 待做：SSE 流式、取消、Redis Lua 限流/配额/结算、usage 流水、幂等、`/v1/usage`、`/metrics`
+- [x] M4 平台控制面：M4A 完成 FastAPI 控制面、租户/API Key/scope 鉴权、配额表 CRUD 与审计、adapter 注册/上下线与 `/v1/models`、非流式 `/v1/chat/completions`（接入引擎 worker）；M4B 完成 SSE 流式与取消/慢客户端策略、Redis Lua 限流/配额/结算、usage 流水、幂等、`/v1/usage`、`/metrics`
 - [ ] M5 训练平台：数据集上传、训练任务队列/worker/重试/取消、QLoRA、评测门禁、adapter 版本
 - [ ] M6 稳定性与运维：故障注入、压测、配额对账重建、管理 CLI（可选简单管理页）
 
@@ -51,7 +51,7 @@ cd /d/loraserve
 .venv/Scripts/python.exe benchmarks/baseline.py --model Qwen/Qwen2.5-0.5B-Instruct --max-new-tokens 128 --repeats 3
 ```
 
-注意：Triton kernel 需在 WSL2/Linux 下开发，Windows 原生环境不安装 Triton；M4 的 Postgres/Redis 也计划在 WSL2 内用 docker compose 启动（详见 [docs/design.md](docs/design.md) 4.5 节）。
+注意：Triton kernel 需在 WSL2/Linux 下开发，Windows 原生环境不安装 Triton；M4 的 Postgres/Redis 用 WSL2 内的 docker compose 启动（详见 [docs/design.md](docs/design.md) 4.5 节）。
 
 ### WSL2 环境（当前已配置）
 
@@ -134,12 +134,39 @@ wsl.exe -d Ubuntu -e bash -lc 'cd /mnt/d/loraserve && docker compose up -d'
 
 已实现接口：
 
-- 推理：`POST /v1/chat/completions`（非流式；`model` 为 `base` 或本租户 `ACTIVE` adapter 名称；支持 `temperature/top_p/max_tokens/max_completion_tokens/seed`，`stream=true`、`client_request_id` 等 M4B 参数返回 `400 unsupported_parameter`）、`GET /v1/models`
+- 推理：`POST /v1/chat/completions`（非流式与 `stream=true` SSE；`model` 为 `base` 或本租户 `ACTIVE` adapter 名称；支持 `temperature/top_p/max_tokens/max_completion_tokens/stop/seed`、`stream_options.include_usage`、`client_request_id` 幂等；客户端断开或慢客户端会取消请求并按实际用量结算）、`GET /v1/models`、`GET /v1/usage`
 - 租户控制面：`POST/GET /v1/adapters`、`GET /v1/adapters/{id}`、`GET /v1/adapters/{id}/evaluations`（M4A 返回空列表）、`POST /v1/adapters/{id}/activate`、`POST /v1/adapters/{id}/deactivate`
-- 管理（admin）：`POST/GET /admin/tenants`、`GET/PATCH /admin/tenants/{id}`、`PATCH /admin/tenants/{id}/quotas`、`POST /admin/tenants/{id}/keys`、`DELETE /admin/keys/{id}`、`GET /admin/audit`
-- 运维：`GET /healthz`、`GET /readyz`（DB + 引擎线程就绪；Redis 在 M4B 接入）
+- 管理（admin）：`POST/GET /admin/tenants`、`GET/PATCH /admin/tenants/{id}`、`PATCH /admin/tenants/{id}/quotas`、`POST /admin/tenants/{id}/keys`、`DELETE /admin/keys/{id}`、`GET /admin/usage`、`GET /admin/audit`
+- 运维：`GET /healthz`、`GET /readyz`（DB + Redis + 引擎线程就绪）、`GET /metrics`（Prometheus 文本格式）
 
 配置通过 `LORASERVE_*` 环境变量或 `.env` 覆盖（见 `engine/server/config.py`，默认值适配本地 docker compose）。
+
+### M4B 验收（SSE 流式、配额限流、用量与可观测性）
+
+```bash
+# 1) 启动 Postgres/Redis（WSL2 Docker；Windows 宿主通过 localhost:5432 / 6379 访问）
+wsl.exe -d Ubuntu -e bash -lc 'cd /mnt/d/loraserve && docker compose up -d'
+
+# 2) 迁移 + 创建首个管理员租户与 API Key（首次执行；明文 Key 只打印一次）
+./.venv/Scripts/python.exe -m engine.server.migrate
+./.venv/Scripts/python.exe -m engine.server.bootstrap --tenant-name admin
+
+# 3) 后端测试（独立测试库 loraserve_test + Redis db 15，会清空测试库）与 lint
+./.venv/Scripts/python.exe -m pytest tests/server -q
+./.venv/Scripts/python.exe -m ruff check engine/server tests/server tests/test_worker.py
+
+# 4) 启动服务（单进程：引擎在专属线程内运行；真实模型需本机 GPU/CUDA）
+./.venv/Scripts/python.exe -m engine.server
+
+# 5) 冒烟：流式对话（Key 来自 bootstrap / 创建 Key 的输出）
+curl -N http://127.0.0.1:8000/v1/chat/completions \
+  -H "Authorization: Bearer $LORASERVE_API_KEY" -H "Content-Type: application/json" \
+  -d '{"model":"base","messages":[{"role":"user","content":"你好"}],"stream":true,"max_tokens":32}'
+
+# 6) 观测
+curl http://127.0.0.1:8000/readyz
+curl http://127.0.0.1:8000/metrics
+```
 
 ## 目录结构
 
@@ -178,12 +205,15 @@ loraserve/
 │     ├─ schemas.py          # Pydantic 请求/响应模型（M4A）
 │     ├─ security.py         # API Key 生成与哈希（M4A）
 │     ├─ bootstrap.py        # 创建首个租户与 admin Key（M4A）
-│     ├─ quota.py            # 多租户 token 配额（M4B）
-│     └─ worker.py           # 引擎线程与异步队列桥接（M4A）
+│     ├─ quota.py            # 多租户 token 配额、限流与幂等存储（Redis Lua，M4B）
+│     ├─ metrics.py          # Prometheus 指标注册与渲染（M4B）
+│     ├─ sse.py              # SSE 编码、StopSequenceFilter、token 编码缓存（M4B）
+│     └─ worker.py           # 引擎线程桥接、SSE 流式与取消（M4A/M4B）
 ├─ training/
 │  └─ train_lora.py          # QLoRA 训练入口（M5）
 ├─ tests/
-│  └─ server/                # 后端 API / DB 测试（M4A，需 Postgres）
+│  ├─ server/                # 后端 API / DB / 配额 / SSE 测试（M4，需 Postgres + Redis）
+│  └─ test_worker.py         # 真实 EngineWorker / Engine.cancel 测试（M4B）
 ├─ benchmarks/
 │  ├─ baseline.py            # M0 HF 基线
 │  ├─ parity_check.py        # M1 真实模型 greedy 一致性验收

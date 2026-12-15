@@ -8,6 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 _ADAPTER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_CLIENT_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
 
 class TenantCreateRequest(BaseModel):
@@ -114,3 +115,53 @@ class ChatCompletionRequest(BaseModel):
     stream_options: dict[str, Any] | None = None
     stop: str | list[str] | None = None
     client_request_id: str | None = None
+
+    @field_validator("stop")
+    @classmethod
+    def _normalize_stop(cls, value: str | list[str] | None) -> list[str]:
+        if value is None:
+            return []
+        stop = [value] if isinstance(value, str) else list(value)
+        if len(stop) > 4:
+            raise ValueError("stop accepts at most 4 sequences")
+        for item in stop:
+            if not isinstance(item, str):
+                raise TypeError("stop sequences must be strings")
+            if not item:
+                raise ValueError("stop sequences must not be empty")
+            if len(item) > 64:
+                raise ValueError("stop sequences must be at most 64 characters")
+        return stop
+
+    @field_validator("client_request_id")
+    @classmethod
+    def _validate_client_request_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not _CLIENT_REQUEST_ID_RE.match(value):
+            raise ValueError(
+                "client_request_id must be 1-128 characters of "
+                "[A-Za-z0-9_.:-]"
+            )
+        return value
+
+    @field_validator("stream_options")
+    @classmethod
+    def _validate_stream_options(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        unknown = sorted(set(value) - {"include_usage"})
+        if unknown:
+            raise ValueError(
+                "stream_options only supports 'include_usage'; got "
+                + ", ".join(unknown)
+            )
+        if "include_usage" in value and not isinstance(value["include_usage"], bool):
+            raise ValueError("stream_options.include_usage must be a boolean")
+        return value
+
+    @model_validator(mode="after")
+    def _check_stream_options_requires_stream(self) -> ChatCompletionRequest:
+        if self.stream_options is not None and not self.stream:
+            raise ValueError("stream_options is only supported when stream is true")
+        return self

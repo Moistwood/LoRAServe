@@ -177,6 +177,29 @@ class Engine:
     def has_unfinished_requests(self) -> bool:
         return self.scheduler.has_unfinished_requests()
 
+    def cancel(self, sequence: Sequence | str, reason: str = "cancelled") -> bool:
+        """Cancel a queued or running sequence at a step boundary.
+
+        The KV blocks and any pinned adapter slot are released immediately,
+        exactly like a naturally finished sequence. Returns ``True`` when the
+        sequence was active and got cancelled, ``False`` when it is unknown or
+        already finished.
+        """
+        target: Sequence | None = None
+        if isinstance(sequence, Sequence):
+            target = sequence
+        else:
+            for candidate in (*self.scheduler.running, *self.scheduler.waiting):
+                if candidate.seq_id == sequence:
+                    target = candidate
+                    break
+        if target is None or target.status is SequenceStatus.FINISHED:
+            return False
+        self.scheduler.finish(target, reason)
+        self._release_sequence_adapter(target)
+        self._sampling_generators.pop(target.seq_id, None)
+        return True
+
     # ------------------------------------------------------------------ request
     def add_request(self, request: Request) -> Sequence:
         adapter_id = request.adapter_id
