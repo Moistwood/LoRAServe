@@ -29,7 +29,7 @@ from torch import nn
 from safetensors.torch import load_file
 
 from engine.cache.adapter_pool import AdapterPool
-from engine.kernels.sgmv import group_tokens_by_slot
+from engine.kernels.sgmv import group_tokens_by_slot, sgmv_lora
 
 _PEFT_PREFIX = "base_model.model."
 _LORA_KEY_RE = re.compile(r"^(?P<module>.+)\.lora_(?P<which>[AB])(?:\.[^.]+)?\.weight$")
@@ -180,14 +180,19 @@ def multi_lora_linear(
     pool: AdapterPool,
     module_name: str,
     slot_ids: Sequence[int],
+    *,
+    use_triton: bool = False,
 ) -> torch.Tensor:
-    """Reference multi-LoRA linear: ``base_out + scale * (x @ A.T) @ B.T``.
+    """Multi-LoRA linear: ``base_out + scale * (x @ A.T) @ B.T``.
 
     ``x`` is ``[T, in]``, ``base_out`` is ``[T, out]`` and ``slot_ids`` has
     one entry per token.  ``-1`` means "base model only" and is skipped;
     non-negative ids are adapter slots in ``pool``.  Token order is preserved
     in the output; tokens are grouped internally by slot through
     :func:`group_tokens_by_slot`.
+
+    By default the pure-PyTorch reference path runs; with ``use_triton=True``
+    the optional CUDA SGMV kernel in :mod:`engine.kernels.sgmv` is used.
     """
     if x.ndim != 2 or base_out.ndim != 2:
         raise ValueError("x and base_out must be 2-D")
@@ -203,16 +208,34 @@ def multi_lora_linear(
         if not isinstance(slot, int) or isinstance(slot, bool) or slot < -1:
             raise ValueError(f"slot id must be an int >= -1, got {slot!r}")
 
-    result = base_out.clone()
     if x.shape[0] == 0:
-        return result
+        return base_out.clone()
 
     active_indices = [idx for idx, slot in enumerate(slot_ids) if slot >= 0]
     if not active_indices:
-        return result
+        return base_out.clone()
     active_slots = [int(slot_ids[idx]) for idx in active_indices]
     token_indices, seg_offsets, seg_ids = group_tokens_by_slot(active_slots)
 
+    if use_triton:
+        if x.device.type != "cuda":
+            raise RuntimeError("use_triton=True requires CUDA tensors")
+        original_indices = [active_indices[local] for local in token_indices]
+        a_pool, b_pool = pool.module_pools(module_name)
+        return sgmv_lora(
+            x,
+            base_out,
+            a_pool,
+            b_pool,
+            original_indices,
+            seg_offsets,
+            seg_ids,
+            pool.slot_scales(),
+            rank=pool.rank,
+            inplace=False,
+        )
+
+    result = base_out.clone()
     for seg_i, slot in enumerate(seg_ids):
         local_group = token_indices[seg_offsets[seg_i]:seg_offsets[seg_i + 1]]
         original_indices = [active_indices[local] for local in local_group]
@@ -255,13 +278,21 @@ def lora_slot_context(slot_ids: Sequence[int] | torch.Tensor | None):
 class MultiLoRALinear(nn.Module):
     """Wrap a Hugging Face ``nn.Linear`` with the reference multi-LoRA delta."""
 
-    def __init__(self, base_layer: nn.Linear, pool: AdapterPool, module_name: str) -> None:
+    def __init__(
+        self,
+        base_layer: nn.Linear,
+        pool: AdapterPool,
+        module_name: str,
+        *,
+        use_triton: bool = False,
+    ) -> None:
         super().__init__()
         if not isinstance(base_layer, nn.Linear):
             raise TypeError(f"MultiLoRALinear expects nn.Linear, got {type(base_layer).__name__}")
         self.base_layer = base_layer
         self.pool = pool
         self.module_name = module_name
+        self.use_triton = use_triton
 
     @property
     def in_features(self) -> int:
@@ -292,16 +323,27 @@ class MultiLoRALinear(nn.Module):
             )
         x_2d = x.reshape(token_count, x.shape[-1])
         base_2d = base.reshape(token_count, base.shape[-1])
-        out = multi_lora_linear(x_2d, base_2d, self.pool, self.module_name, slots)
+        out = multi_lora_linear(
+            x_2d,
+            base_2d,
+            self.pool,
+            self.module_name,
+            slots,
+            use_triton=self.use_triton,
+        )
         return out.reshape(base.shape)
 
 
-def install_lora_adapters(model: nn.Module, pool: AdapterPool) -> list[str]:
+def install_lora_adapters(
+    model: nn.Module, pool: AdapterPool, *, use_triton: bool = False
+) -> list[str]:
     """Replace targeted ``nn.Linear`` modules of ``model`` with wrappers.
 
     Module names come from the pool (canonical HF names such as
     ``model.layers.0.self_attn.q_proj``).  The replacement is validated before
     any module is mutated, so a failed call leaves the model untouched.
+    ``use_triton=True`` routes every wrapped layer through the CUDA SGMV
+    kernel.
     """
     module_names = pool.module_names
     if not module_names:
@@ -322,5 +364,9 @@ def install_lora_adapters(model: nn.Module, pool: AdapterPool) -> list[str]:
         parent = model.get_submodule(parent_path) if parent_path else model
         replacements.append((module_name, parent, attr, module_name, module))
     for _, parent, attr, module_name, module in replacements:
-        setattr(parent, attr, MultiLoRALinear(module, pool, module_name))
+        setattr(
+            parent,
+            attr,
+            MultiLoRALinear(module, pool, module_name, use_triton=use_triton),
+        )
     return list(module_names)

@@ -115,6 +115,8 @@ class AdapterPool:
         self._copy_stream = (
             torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
         )
+        self._scale_cache: Any = None
+        self._scales_dirty = True
 
     # ------------------------------------------------------------------ helpers
     @property
@@ -175,6 +177,7 @@ class AdapterPool:
         slot.state = AdapterState.LOADING
         slot.ref_count = 0
         slot.event = None
+        self._scales_dirty = True
 
         if self._copy_stream is not None:
             event = torch.cuda.Event()
@@ -225,6 +228,7 @@ class AdapterPool:
         slot.ref_count = 0
         slot.last_used = 0
         slot.event = None
+        self._scales_dirty = True
 
     # ------------------------------------------------------------------- public
     def register(
@@ -424,3 +428,31 @@ class AdapterPool:
         if slot.adapter_id is None:
             raise AdapterPoolError(f"slot {slot_id} is empty")
         return self._record(slot.adapter_id).scale
+
+    def module_pools(self, module_name: str) -> tuple[Any, Any]:
+        """Return the dense ``(A_pool, B_pool)`` tensors for ``module_name``.
+
+        ``A_pool`` is ``[num_gpu_slots, rank, in_features]`` and ``B_pool`` is
+        ``[num_gpu_slots, out_features, rank]``; both live on the pool device.
+        """
+        if module_name not in self._gpu_a:
+            raise AdapterPoolError(f"module {module_name!r} is not part of this pool")
+        return self._gpu_a[module_name], self._gpu_b[module_name]
+
+    def slot_scales(self) -> Any:
+        """Return cached per-slot scales as a float32 tensor on the pool device.
+
+        Empty slots carry scale 0.  The cache is rebuilt lazily whenever a slot
+        changes adapter (load or eviction), so kernel callers can pass it
+        without rebuilding a host list per module invocation.
+        """
+        if self._scales_dirty or self._scale_cache is None:
+            scales = torch.zeros(
+                self.num_gpu_slots, dtype=torch.float32, device=self.device
+            )
+            for slot in self.slots:
+                if slot.adapter_id is not None:
+                    scales[slot.slot_id] = self._record(slot.adapter_id).scale
+            self._scale_cache = scales
+            self._scales_dirty = False
+        return self._scale_cache
