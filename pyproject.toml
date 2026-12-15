@@ -13,7 +13,7 @@ dependencies = []
 [project.optional-dependencies]
 gpu = [
   "torch>=2.4",
-  "triton>=3.0",
+  "triton>=3.0; sys_platform == 'linux'",
   "transformers>=4.44",
   "accelerate>=0.33",
   "safetensors>=0.4",

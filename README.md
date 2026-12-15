@@ -33,6 +33,23 @@ pip install -U pip
 pip install -e ".[gpu,serve,dev]"
 ```
 
+### Windows 原生环境（当前已配置）
+
+本机已创建 `D:\loraserve\.venv`（Python 3.12），并安装：
+
+- `torch 2.6.0+cu124`（CUDA 可用，RTX 4060 Laptop）
+- `transformers 5.27.1`、`accelerate`、`safetensors`、`numpy`
+
+在 Windows 下可以用该虚拟环境直接跑 CPU/GPU 基线与测试：
+
+```bash
+cd /d/loraserve
+.venv/Scripts/python.exe -m unittest discover -s tests -v
+.venv/Scripts/python.exe benchmarks/baseline.py --model Qwen/Qwen2.5-0.5B-Instruct --max-new-tokens 128 --repeats 3
+```
+
+注意：Triton kernel 仍建议在 WSL2/Linux 下开发，Windows 原生环境不安装 Triton。
+
 如果只跑纯 Python 测试（例如当前 Windows 环境），不需要安装任何第三方依赖：
 
 ```bash
