@@ -80,3 +80,19 @@ class Sequence:
     @property
     def num_generated_tokens(self) -> int:
         return len(self.generated_ids)
+
+
+@dataclass
+class SequenceRun:
+    """The slice of a sequence to process in one forward step."""
+
+    sequence: Sequence
+    start: int
+    num_tokens: int
+
+
+@dataclass
+class ForwardBatch:
+    """All runs to execute in one engine step."""
+
+    runs: list[SequenceRun]

@@ -10,8 +10,8 @@
 - [x] `BlockManager`：分页 KV 块分配、引用计数、`fork` 共享（纯 Python，带单元测试）
 - [x] SGMV token 分组辅助函数（后续 Triton kernel 使用）
 - [x] M0 基线脚本 `benchmarks/baseline.py`
-- [ ] M0 在 4060 上跑通 `Qwen2.5-0.5B-Instruct`，记录基线数据
-- [ ] M1 朴素推理引擎 + HF 一致性测试
+- [x] M0 在 4060 上跑通 `Qwen2.5-0.5B-Instruct`，记录基线数据（见 [docs/results.md](docs/results.md)）
+- [x] M1 朴素推理引擎 + 分页 KV Cache + HF 一致性测试（`benchmarks/parity_check.py` 用于真实模型验收）
 - [ ] M2 连续批处理 + 分块 Prefill + 调度循环
 - [ ] M3 适配器池 + Triton SGMV kernel（多 LoRA 异构批处理）
 - [ ] M4 OpenAI 兼容 API + SSE + 取消 + 配额
@@ -65,6 +65,17 @@ python benchmarks/baseline.py --model Qwen/Qwen2.5-0.5B-Instruct --max-new-token
 
 脚本会输出每次运行的首 token 延迟（TTFT）、总耗时、生成 token/s 和峰值显存占用。
 
+### M1 验收
+
+```bash
+# 纯 Python 单元测试（含 tiny 模型 greedy 一致性）
+PYTHONDONTWRITEBYTECODE=1 .venv/Scripts/python.exe -m unittest discover -s tests -v
+
+# 真实模型逐 token 对比 HF generate（本机 GPU）
+.venv/Scripts/python.exe benchmarks/parity_check.py \
+  --model Qwen/Qwen2.5-0.5B-Instruct --max-new-tokens 16
+```
+
 ## 目录结构
 
 ```
@@ -72,11 +83,13 @@ loraserve/
 ├─ engine/
 │  ├─ config.py              # EngineConfig
 │  ├─ types.py               # Request / Sequence / SamplingParams
+│  ├─ engine.py              # M1 单请求朴素引擎（prefill + decode + 块增长）
 │  ├─ cache/
 │  │  ├─ block_manager.py    # 分页 KV 块管理（已实现）
+│  │  ├─ paged_kv_cache.py   # HF Cache 适配：分页写入 + 前缀 gather（M1）
 │  │  └─ adapter_pool.py     # 适配器内存池（M3 实现）
 │  ├─ kernels/
-│  │  ├─ paged_attention.py  # Triton decode kernel（M1/M3）
+│  │  ├─ paged_attention.py  # Triton decode kernel（M3）
 │  │  └─ sgmv.py             # 多 LoRA 分段矩阵乘（分组已实现，kernel 待写）
 │  ├─ model/
 │  │  └─ runner.py           # 模型加载 / forward / 采样（M1）
@@ -90,9 +103,11 @@ loraserve/
 │  └─ train_lora.py          # QLoRA 训练入口（M5）
 ├─ tests/
 ├─ benchmarks/
-│  └─ baseline.py            # M0 HF 基线
+│  ├─ baseline.py            # M0 HF 基线
+│  └─ parity_check.py        # M1 真实模型 greedy 一致性验收
 └─ docs/
-   └─ design.md
+   ├─ design.md
+   └─ results.md             # 里程碑实验与验收记录
 ```
 
 ## 开发约定
