@@ -13,7 +13,13 @@ Exit code is non-zero if any prompt mismatches.
 from __future__ import annotations
 
 import argparse
+import sys
 import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from engine.config import EngineConfig
 from engine.engine import Engine
@@ -77,6 +83,10 @@ def main() -> None:
                 input_ids=input_ids.to(device),
                 max_new_tokens=args.max_new_tokens,
                 do_sample=False,
+                # Qwen2.5's generation_config sets repetition_penalty=1.1, which
+                # generate() applies even in greedy mode. The engine implements
+                # pure argmax, so disable it for a like-for-like comparison.
+                repetition_penalty=1.0,
                 pad_token_id=tokenizer.eos_token_id,
             )
         hf_tokens = hf_out[0, len(prompt_ids):].tolist()

@@ -49,6 +49,8 @@ PYTHONDONTWRITEBYTECODE=1 .venv/Scripts/python.exe -m unittest discover -s tests
 
 预期每个 prompt 输出 `match: True`，最后打印 `RESULT: PASS`。
 
+真实模型验收结果（2026-12-15，本地模型 `D:/models/Qwen2.5-0.5B-Instruct`，3 条 prompt × 16 tokens）：全部 `match: True`，`RESULT: PASS`。说明：Qwen2.5 的 `generation_config` 带有 `repetition_penalty=1.1`，`generate()` 在 greedy 模式下仍会应用；验收脚本显式传 `repetition_penalty=1.0`，与引擎的纯 argmax 对齐后逐 token 一致（最初因此出现假不一致，已定位并修正）。
+
 ## M2：连续批处理 + 分块 Prefill + 调度循环
 
 单元测试（共 68 项，CPU 即可运行；其中 15 项为 M2 新增）：
@@ -79,4 +81,4 @@ HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1 \
 | serial（逐请求） | 14.253 s | 35.92 tok/s | 29.01 ms | 869.09 ms |
 | continuous batching（16 并发） | 2.846 s | 179.90 tok/s | 96.46 ms | 2846.00 ms |
 
-连续批处理吞吐为串行的 **5.01×**（脚本输出 `RESULT: PASS`）。batched 模式一次提交 16 条请求，调度循环把 16 路 decode 合并为一步，因此单请求延迟比串行高，但总吞吐显著提升。真实模型的 M1 greedy parity 仍以 `benchmarks/parity_check.py` 为准，本文件尚未记录真实模型 parity 输出。
+连续批处理吞吐为串行的 **5.01×**（脚本输出 `RESULT: PASS`）。batched 模式一次提交 16 条请求，调度循环把 16 路 decode 合并为一步，因此单请求延迟比串行高，但总吞吐显著提升。
