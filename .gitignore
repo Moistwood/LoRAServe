@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Build artifacts
+build/
+dist/
+*.so
+
+# Model / training artifacts
+models/
+artifacts/
+checkpoints/
+adapters/
+*.safetensors
+*.bin
+*.pt
+*.pth
+
+# Benchmarks
+benchmarks/results/
+
+# Environment
+.env
+.DS_Store
