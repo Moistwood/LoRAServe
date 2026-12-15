@@ -14,7 +14,7 @@
 - [x] M1 朴素推理引擎 + 分页 KV Cache + HF 一致性测试（`benchmarks/parity_check.py` 用于真实模型验收）
 - [x] M2 连续批处理 + 分块 Prefill + 调度循环（见 [docs/results.md](docs/results.md)）
 - [x] M3 适配器池 + Triton SGMV kernel + 引擎端到端多 LoRA 路由（见 [docs/results.md](docs/results.md)）
-- [ ] M4 平台控制面：FastAPI + Postgres + Redis、租户/API Key/scope 鉴权、限流、配额与用量、OpenAI 兼容 API + SSE + 取消
+- [ ] M4 平台控制面（进行中）：M4A 已完成 FastAPI 控制面、租户/API Key/scope 鉴权、配额表 CRUD 与审计、adapter 注册/上下线与 `/v1/models`、非流式 `/v1/chat/completions`（接入引擎 worker）；M4B 待做：SSE 流式、取消、Redis Lua 限流/配额/结算、usage 流水、幂等、`/v1/usage`、`/metrics`
 - [ ] M5 训练平台：数据集上传、训练任务队列/worker/重试/取消、QLoRA、评测门禁、adapter 版本
 - [ ] M6 稳定性与运维：故障注入、压测、配额对账重建、管理 CLI（可选简单管理页）
 
@@ -115,10 +115,40 @@ export PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 # 只对齐 PyTorch 参考路径：--backend reference --skip-throughput
 ```
 
+### M4A 验收（平台控制面 + 非流式推理）
+
+```bash
+# 1) 启动 Postgres/Redis（WSL2 Docker；Windows 宿主通过 localhost:5432 / 6379 访问）
+wsl.exe -d Ubuntu -e bash -lc 'cd /mnt/d/loraserve && docker compose up -d'
+
+# 2) 数据库迁移 + 创建首个管理员租户与 API Key（明文 Key 只打印一次，注意保存）
+./.venv/Scripts/python.exe -m engine.server.migrate
+./.venv/Scripts/python.exe -m engine.server.bootstrap --tenant-name admin
+
+# 3) 后端测试（使用独立数据库 loraserve_test，每个用例清空表，不碰开发数据）
+./.venv/Scripts/python.exe -m pytest tests/server -q
+
+# 4) 启动服务（单进程：引擎在专属线程内运行；真实模型需本机 GPU/CUDA）
+./.venv/Scripts/python.exe -m engine.server
+```
+
+已实现接口：
+
+- 推理：`POST /v1/chat/completions`（非流式；`model` 为 `base` 或本租户 `ACTIVE` adapter 名称；支持 `temperature/top_p/max_tokens/max_completion_tokens/seed`，`stream=true`、`client_request_id` 等 M4B 参数返回 `400 unsupported_parameter`）、`GET /v1/models`
+- 租户控制面：`POST/GET /v1/adapters`、`GET /v1/adapters/{id}`、`GET /v1/adapters/{id}/evaluations`（M4A 返回空列表）、`POST /v1/adapters/{id}/activate`、`POST /v1/adapters/{id}/deactivate`
+- 管理（admin）：`POST/GET /admin/tenants`、`GET/PATCH /admin/tenants/{id}`、`PATCH /admin/tenants/{id}/quotas`、`POST /admin/tenants/{id}/keys`、`DELETE /admin/keys/{id}`、`GET /admin/audit`
+- 运维：`GET /healthz`、`GET /readyz`（DB + 引擎线程就绪；Redis 在 M4B 接入）
+
+配置通过 `LORASERVE_*` 环境变量或 `.env` 覆盖（见 `engine/server/config.py`，默认值适配本地 docker compose）。
+
 ## 目录结构
 
 ```
 loraserve/
+├─ docker-compose.yml        # 本地 Postgres 16 + Redis 7（M4）
+├─ .env.example              # 环境变量模板（M4）
+├─ migrations/
+│  └─ 0001_init.sql          # 初始 9 张业务表（M4A）
 ├─ engine/
 │  ├─ config.py              # EngineConfig
 │  ├─ types.py               # Request / Sequence / SamplingParams / StepOutput
@@ -138,12 +168,22 @@ loraserve/
 │  ├─ scheduler/
 │  │  └─ scheduler.py        # 调度循环：chunked prefill / 抢占 / 优先队列（M2）
 │  └─ server/
-│     ├─ api.py              # FastAPI + SSE（M4）
-│     ├─ quota.py            # 多租户 token 配额（M4）
-│     └─ worker.py           # 引擎线程与异步队列桥接（M4）
+│     ├─ api.py              # FastAPI 路由与 SSE（M4）
+│     ├─ auth.py             # Bearer Key 鉴权与 scope（M4A）
+│     ├─ chat.py             # chat template / 采样参数转换（M4A）
+│     ├─ config.py           # ServerSettings（LORASERVE_* 环境变量）
+│     ├─ db.py               # Postgres 异步访问层（M4A）
+│     ├─ errors.py           # 统一错误体与异常处理（M4A）
+│     ├─ migrate.py          # SQL 迁移执行器（M4A）
+│     ├─ schemas.py          # Pydantic 请求/响应模型（M4A）
+│     ├─ security.py         # API Key 生成与哈希（M4A）
+│     ├─ bootstrap.py        # 创建首个租户与 admin Key（M4A）
+│     ├─ quota.py            # 多租户 token 配额（M4B）
+│     └─ worker.py           # 引擎线程与异步队列桥接（M4A）
 ├─ training/
 │  └─ train_lora.py          # QLoRA 训练入口（M5）
 ├─ tests/
+│  └─ server/                # 后端 API / DB 测试（M4A，需 Postgres）
 ├─ benchmarks/
 │  ├─ baseline.py            # M0 HF 基线
 │  ├─ parity_check.py        # M1 真实模型 greedy 一致性验收

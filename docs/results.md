@@ -119,3 +119,36 @@ export PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 | lora（a/b 混合） | 4.712 s | 108.66 tok/s | 133.35 ms |
 
 lora 相对 base 为 0.77×；开销主要来自每 token 的 LoRA 路由与额外矩阵乘。
+
+## M4A：平台控制面 + 非流式推理
+
+环境：Windows 原生 `.venv`（Python 3.12，FastAPI 0.168.1 / httpx 0.29.0 / psycopg 3.3.10 / pydantic-settings 2.16.4 / pytest 9.2.0 / ruff 0.17.7）和 WSL2 `~/.venvs/loraserve`；Postgres 16（WSL2 Docker，`localhost:5432`），测试库 `loraserve_test`。
+
+```bash
+# 后端测试（独立测试库，每个用例 TRUNCATE 全部业务表）
+./.venv/Scripts/python.exe -m pytest tests/server -q
+
+# 全量测试（M0–M4A）
+./.venv/Scripts/python.exe -m pytest -q
+
+# 代码检查
+./.venv/Scripts/python.exe -m ruff check engine/server tests/server
+```
+
+结果：
+
+- `tests/server`：**39 passed**（Windows 与 WSL2 各跑一遍均通过）——API 30 项、DB 层 7 项、bootstrap 2 项。
+- 全量 `pytest`：**127 passed, 7 skipped**（7 个 skip 为既有的 GPU/Triton 用例）。
+- `ruff check engine/server tests/server`：`All checks passed!`
+- bootstrap 手工冒烟：`python -m engine.server.bootstrap --tenant-name smoke-admin` 成功创建租户与 admin Key，`GET /admin/tenants` 可用该 Key 访问；冒烟租户已清理。
+
+覆盖内容：
+
+- 鉴权与 scope：`Authorization: Bearer ls_<prefix>.<secret>`，参数化覆盖 5 种畸形/未知 Key，均返回 401 + `WWW-Authenticate`；inference Key 调 control/admin 接口返回 403 `insufficient_scope`；撤销后立即失效；租户暂停返回 403 `tenant_suspended`。
+- 租户/Key/配额：创建租户 + 首个 Key、重复租户名 409、租户列表/详情、配额 PATCH（空 body/负值 400，未知租户 404）、吊销幂等、审计事件（`tenant.create`、`api_key.create`、`api_key.bootstrap`）。
+- Adapter 注册与上下线：`PENDING_EVAL` → 激活，版本号递增，激活新版本自动停用同租户同名旧版本，跨租户隔离；`artifact_path` 白名单拦截 `..`/绝对路径/目录本身（400 `invalid_artifact_path`）；`/v1/models` 只列当前租户 `ACTIVE` adapter。
+- 非流式推理：`/v1/chat/completions` 经 `EngineWorker` 线程安全提交生成并返回 OpenAI 兼容响应；usage 统计、`finish_reason=length`、`max_completion_tokens` 别名、上下文长度截断与超限 400；M4B 参数（`stream=true`、`stream_options`、非空 `stop`、`client_request_id`）返回 400 `unsupported_parameter`。
+- 引擎错误映射：OOM / adapter 池满 / adapter 未加载 / tokenizer 未就绪 → 503 对应错误码；内部 `RuntimeError` → 503 `engine_error` 且不泄露内部消息。
+- 错误信封：统一 `{"error": {"message", "type", "code", "request_id"}}` + `x-request-id` 响应头；404/405/422 均转换为统一格式。
+
+说明：本阶段 Redis 尚未接入（M4B 的限流/配额/取消/用量流水依赖它），因此 `docker-compose.yml` 虽已包含 Redis 服务，但服务进程当前只连接 Postgres。
