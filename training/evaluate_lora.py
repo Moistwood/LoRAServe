@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -95,6 +96,7 @@ def evaluate(
     eval_fraction: float = 0.2,
 ) -> dict[str, Any]:
     """Score an adapter on the held-out split of a dataset."""
+    os.environ.setdefault("USE_HUB_KERNELS", "0")
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 

@@ -918,7 +918,8 @@ class Database:
         async with self.connection() as conn:
             cur = await conn.execute(
                 "UPDATE training_jobs SET status = %s, error = %s, "
-                "metrics = COALESCE(%s, metrics), result_adapter_id = %s, "
+                "metrics = COALESCE(%s, metrics), "
+                "adapter_id = COALESCE(%s, adapter_id), result_adapter_id = %s, "
                 "progress = CASE WHEN %s = 'SUCCEEDED' THEN 1.0 ELSE progress END, "
                 "finished_at = now(), updated_at = now() "
                 "WHERE id = %s AND status = 'RUNNING' "
@@ -928,6 +929,7 @@ class Database:
                     status,
                     error,
                     Jsonb(metrics) if metrics is not None else None,
+                    result_adapter_id,
                     result_adapter_id,
                     status,
                     job_id,

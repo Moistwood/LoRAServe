@@ -119,6 +119,10 @@ class AdapterPool:
         self._scales_dirty = True
 
     # ------------------------------------------------------------------ helpers
+    def has_adapter(self, adapter_id: str) -> bool:
+        """Return whether ``adapter_id`` has registered weights in the pool."""
+        return adapter_id in self._adapters
+
     @property
     def use_pinned_memory(self) -> bool:
         return self.device.type == "cuda"

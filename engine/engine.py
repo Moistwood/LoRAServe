@@ -138,6 +138,19 @@ class Engine:
         )
         return adapter.adapter_id
 
+    def ensure_adapter(self, path: str, *, adapter_id: str) -> str:
+        """Load ``adapter_id`` from ``path`` unless it is already registered.
+
+        Inference servers call this lazily: adapters activated after startup
+        (for example by the training worker) are loaded on first request, and
+        concurrent requests for the same adapter are serialized on the engine
+        thread so only one loads from disk.
+        """
+        pool = self.adapter_pool
+        if pool is not None and pool.has_adapter(adapter_id):
+            return adapter_id
+        return self.load_adapter(path, adapter_id=adapter_id)
+
     def _release_sequence_adapter(self, sequence: Sequence) -> None:
         entry = self._adapter_requests.pop(sequence.seq_id, None)
         if entry is None:

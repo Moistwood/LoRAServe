@@ -988,6 +988,7 @@ async def test_training_worker_success_creates_adapter_and_eval(
     assert metrics["train_loss"] == pytest.approx(0.5)
     adapter_id = row["result_adapter_id"]
     assert adapter_id is not None
+    assert row["adapter_id"] == adapter_id
     assert metrics["adapter_id"] == str(adapter_id)
 
     adapter = await db.get_adapter(tenant["id"], adapter_id)

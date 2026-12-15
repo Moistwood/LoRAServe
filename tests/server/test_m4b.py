@@ -537,9 +537,46 @@ async def test_stream_routes_to_active_adapter(
     assert done is True
     assert all(chunk["model"] == "lora-s" for chunk in chunks)
     assert client.worker.stream_calls[-1]["adapter_id"] == adapter["id"]
+    # the inference server lazily loads adapters activated after startup
+    assert client.worker.ensured_adapters == [
+        {"adapter_id": adapter["id"], "path": adapter["artifact_path"]}
+    ]
 
     rows = await wait_for_usage(db, tenant_id=tenant["id"])
     assert str(rows[0]["adapter_id"]) == adapter["id"]
+
+
+async def test_chat_adapter_load_failure_returns_503(
+    client: httpx.AsyncClient, admin_headers: dict[str, str]
+):
+    tenant = await create_tenant(client, admin_headers)
+    headers, _ = await create_key(
+        client, admin_headers, tenant["id"], ["control", "inference"]
+    )
+    resp = await client.post(
+        "/v1/adapters",
+        json={"name": "lora-broken", "artifact_path": "paths/lora-broken"},
+        headers=headers,
+    )
+    assert resp.status_code == 201, resp.text
+    adapter = resp.json()
+    await client.db.add_eval_run(
+        tenant_id=tenant["id"],
+        adapter_id=adapter["id"],
+        dataset_path="test-dataset",
+        metrics={"score": 0.9},
+        passed=True,
+    )
+    resp = await client.post(f"/v1/adapters/{adapter['id']}/activate", headers=headers)
+    assert resp.status_code == 200, resp.text
+
+    client.worker.ensure_adapter_error = RuntimeError("adapter file is corrupt")
+    resp = await client.post(
+        "/v1/chat/completions", json=chat_body(model="lora-broken"), headers=headers
+    )
+    assert resp.status_code == 503, resp.text
+    assert resp.json()["error"]["code"] == "adapter_unavailable"
+    assert client.worker.calls == []
 
 
 # ------------------------------------------------------- quotas / idempotency

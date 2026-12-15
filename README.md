@@ -17,6 +17,7 @@
 - [x] M4 平台控制面：M4A 完成 FastAPI 控制面、租户/API Key/scope 鉴权、配额表 CRUD 与审计、adapter 注册/上下线与 `/v1/models`、非流式 `/v1/chat/completions`（接入引擎 worker）；M4B 完成 SSE 流式与取消/慢客户端策略、Redis Lua 限流/配额/结算、usage 流水、幂等、`/v1/usage`、`/metrics`
 - [x] M5 训练平台：数据集上传/校验/落盘、训练任务队列与 worker（`SKIP LOCKED` 领取、租约回收、心跳、重试、取消耗子进程树）、QLoRA/LoRA 训练入口、评测子进程与门禁、adapter 版本（见 [docs/results.md](docs/results.md)）
 - [x] M6 稳定性与运维：运维 CLI（租户/Key/配额/用量/任务/审计/ping/migrate）、配额对账与 CAS 修复（含孤儿 reservation 与 Redis 丢失计数后的懒重建）、只读运维面板 `/admin/ui`、API 并发压测脚本（见 [docs/results.md](docs/results.md)）；故障注入以真实 Postgres/Redis + fake worker 的测试覆盖为主
+- [x] 真实 GPU 端到端（WSL2 + RTX 4060 8GB）：真实 QLoRA 训练 + 评测门禁 + adapter 懒加载 + 非流式/流式推理全链路跑通（见 [docs/results.md](docs/results.md) 末节）
 
 详细数据模型、接口清单与 12 周排期见 [docs/design.md](docs/design.md) 第 4、6 节。
 
@@ -194,7 +195,53 @@ curl http://127.0.0.1:8000/metrics
 - 评测与上线：训练成功后自动进入评测（`training/evaluate_lora.py`，阈值 `LORASERVE_EVAL_THRESHOLD` 默认 0.5）：通过则 adapter 置 `ACTIVE` 并可由 `/v1/chat/completions` 以 `adapter_name` 调用，不通过置 `REJECTED`；`GET /v1/adapters/{id}/evaluations` 返回真实 `eval_runs`；`POST /v1/adapters/{id}/activate` 拒绝未通过评测的版本；`POST /v1/adapters/{id}/evaluate` 可对指定数据集重跑评测
 - 任务状态：`QUEUED → RUNNING → SUCCEEDED | FAILED | CANCELLED`；`FAILED` 在达到 `LORASERVE_MAX_TRAINING_ATTEMPTS`（默认 3）前可重试；worker 崩溃后超过 `LORASERVE_TRAINING_LEASE_SECONDS`（默认 30s）的 `RUNNING` 任务被回收并重试
 
-说明：训练/评测在子进程中执行，Windows 原生事件循环（psycopg 需要 `SelectorEventLoop`）不支持 `asyncio` 子进程，因此 worker 用 `subprocess.Popen` + 线程轮询/终止（Windows 用 `taskkill /F /T`，POSIX 用进程组 kill），兼顾两个平台。真实 QLoRA 训练需要 torch(CUDA)+peft+bitsandbytes+datasets，本机 `.venv` 未安装 peft/bitsandbytes，离线验收用 fake 训练/评测脚本覆盖 worker 全链路（租约/重试/取消/门禁/异常），真实 GPU 训练需在 WSL2/GPU 环境执行。
+说明：训练/评测在子进程中执行，Windows 原生事件循环（psycopg 需要 `SelectorEventLoop`）不支持 `asyncio` 子进程，因此 worker 用 `subprocess.Popen` + 线程轮询/终止（Windows 用 `taskkill /F /T`，POSIX 用进程组 kill），兼顾两个平台。真实 QLoRA 训练需要 torch(CUDA)+peft+bitsandbytes+datasets，本机 `.venv` 未安装 peft/bitsandbytes，离线验收用 fake 训练/评测脚本覆盖 worker 全链路（租约/重试/取消/门禁/异常）；真实 GPU 训练与完整端到端已在 WSL2 上跑通，见下一节。
+
+### 真实 GPU 端到端验证（WSL2 + RTX 4060 8GB）
+
+在 WSL2 Ubuntu 中用真实 `Qwen2.5-0.5B-Instruct` 跑通「上传数据集 → 提交训练任务 → QLoRA 训练 → 评测门禁 → adapter 上线 → 非流式/流式对话」全链路（推理 `LORA_BACKEND=reference`，离线运行 `HF_HUB_OFFLINE=1`）：
+
+```bash
+# WSL2 中；venv 需 torch(CUDA) + peft + bitsandbytes + datasets + prometheus-client + python-multipart
+export LORASERVE_DATABASE_URL=postgresql://loraserve:loraserve@127.0.0.1:5432/loraserve_e2e
+export LORASERVE_REDIS_URL=redis://127.0.0.1:6379/1
+export LORASERVE_API_KEY_PEPPER=e2e-pepper
+export LORASERVE_MODEL_NAME=/mnt/d/models/Qwen2.5-0.5B-Instruct
+export LORASERVE_LORA_BACKEND=reference
+export LORASERVE_ADAPTERS_DIR=/mnt/d/loraserve/e2e_data/adapters
+export LORASERVE_DATASETS_DIR=/mnt/d/loraserve/e2e_data/datasets
+export LORASERVE_TRAINING_RUNS_DIR=/mnt/d/loraserve/e2e_data/training_runs
+
+# 0) 生成演示数据集（确定性；电商客服工单 JSON 三分类/优先级标注，银标数据）
+python -m training.build_demo_dataset --output data/demo_support_sft.jsonl --size 200
+
+# 1) 迁移 + 创建管理员租户与 API Key（明文只显示一次）
+python -m engine.server.cli migrate
+python -m engine.server.bootstrap --tenant-name e2e-admin --scopes admin,control,inference
+
+# 2) 启动 API 服务（另开终端）
+python -m engine.server
+
+# 3) 上传数据集、提交训练、跑训练 worker（只处理一个任务）
+export KEY=ls_xxx.xxx
+curl -s -X POST http://127.0.0.1:8000/v1/datasets -H "Authorization: Bearer $KEY" \
+  -F name=demo_support_sft -F format=sft -F file=@data/demo_support_sft.jsonl
+curl -s -X POST http://127.0.0.1:8000/v1/fine_tuning/jobs -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' -d '{"adapter_name":"demo_support_qlora_e2e","dataset_id":"<上一步 id>","hyperparams":{"rank":8,"lora_alpha":16,"lora_dropout":0.05,"epochs":2,"learning_rate":0.0002,"batch_size":4,"max_seq_len":512,"seed":42}}'
+python -m engine.server.training_worker --once
+
+# 4) 轮询任务直到 SUCCEEDED，然后用 adapter_name 对话（流式加 "stream":true）
+curl -s http://127.0.0.1:8000/v1/fine_tuning/jobs/<job_id> -H "Authorization: Bearer $KEY"
+curl -s -X POST http://127.0.0.1:8000/v1/chat/completions -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' -d '{"model":"demo_support_qlora_e2e","messages":[{"role":"user","content":"订单 123 的快递到哪了"}]}'
+```
+
+实测结果（2026-12-15，RTX 4060 Laptop 8GB，WSL2）：
+
+- 200 条样本训练 80 步（160 训练 / 40 留出），`train_loss 0.2623`、`eval_loss 0.0279`、评测 `score 0.9725` 通过门禁，adapter 自动 `ACTIVE`；训练耗时约 46s。
+- 新增修复：推理请求指定未加载的 adapter 时，API 通过 `Engine.ensure_adapter` / `EngineWorker.ensure_adapter` 懒加载（此前仅在服务启动时预加载 `ACTIVE` adapter，训练后上线的 adapter 会 404/不可用）；加载失败返回 503 `adapter_unavailable`，且不扣额度。
+- 真实引擎实测：非流式 `model=demo_support_qlora_e2e`（adapter）与 `model=base` 均 200；流式 SSE 84 行、带 `include_usage`；任务响应中 `adapter_id == result_adapter_id`（训练完成时同时写入）。
+- 详细数据与 parity 分析见 [docs/results.md](docs/results.md) 末节。
 
 ### M6 验收（运维 CLI、配额对账、只读面板与压测）
 

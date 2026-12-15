@@ -254,6 +254,10 @@ class EngineWorker:
         self._wake.set()
         return stream
 
+    async def ensure_adapter(self, adapter_id: str, path: str) -> None:
+        """Make sure an adapter from the database is loaded in the engine pool."""
+        await self.call(lambda engine: engine.ensure_adapter(path, adapter_id=adapter_id))
+
     async def call(self, fn: Callable[[Engine], Any]) -> Any:
         """Run ``fn(engine)`` on the engine thread and return its result."""
         loop = asyncio.get_running_loop()

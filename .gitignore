@@ -29,3 +29,7 @@ benchmarks/results/
 # Environment
 .env
 .DS_Store
+
+# Local end-to-end runs and training artifacts
+e2e_data/
+data/runs/

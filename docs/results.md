@@ -256,3 +256,68 @@ M6 测试覆盖：
 - 管理 CLI 与只读面板未做真实浏览器端到端验证（面板仅经路由/HTML 断言），管理员 key 的输入与前端调用逻辑基于 `fetch` + 既有 `/admin/*` 接口。
 - `benchmarks/api_load.py` 的并发与 SSE 解析逻辑用 `httpx.MockTransport` 覆盖，未对本机真实 GPU 推理进程产出吞吐/TTFT 数字；真实测量需在 GPU 环境启动 API 后按 README 命令运行。
 - 对账 `--fix` 采用 CAS（若期间发生 reserve/settle 使当前值偏离快照则放弃本次修复并报告 `ok=false`），可安全重跑，不会覆盖并发扣减。
+
+---
+
+## 补强：真实 QLoRA 训练、adapter 懒加载与 WSL2 端到端
+
+环境：Windows 11 + WSL2 Ubuntu 22.04，GPU RTX 4060 Laptop 8GB（CUDA 12.4），torch 2.6.0+cu124 / peft 0.22.0 / transformers 5.27.1 / bitsandbytes 0.51.0；模型 `Qwen2.5-0.5B-Instruct`，离线运行（`HF_HUB_OFFLINE=1 USE_HUB_KERNELS=0`）；Postgres 16 + Redis 在 WSL2 本机。
+
+### 1. 真实 LoRA 评测（`training/build_demo_dataset.py` 生成 200 条电商客服工单 JSON 标注数据，160 训练 / 40 留出）
+
+```bash
+# 数据生成（确定性，seed=42）
+python -m training.build_demo_dataset --output data/demo_support_sft.jsonl --size 200
+# QLoRA 训练（rank=8, alpha=16, lr=2e-4, epoch=2, batch=4, max_seq_len=512, 4bit NF4）
+python -m training.train_lora --data data/demo_support_sft.jsonl --output data/runs/demo_support_qlora/adapter
+# 评测（base 与 adapter 各跑一次）
+python -m training.evaluate_lora --adapter base --data data/demo_support_sft.jsonl --output data/runs/demo_support_qlora/base_eval.json
+python -m training.evaluate_lora --adapter data/runs/demo_support_qlora/adapter --data data/demo_support_sft.jsonl --output data/runs/demo_support_qlora/adapter_eval.json
+```
+
+| 模型 | eval_loss | perplexity | held-out score | 是否通过阈值 0.5 |
+| --- | --- | --- | --- | --- |
+| base（Qwen2.5-0.5B-Instruct） | 1.9596 | 7.0967 | 0.1409 | 否 |
+| demo_support_qlora（rank=8，80 步，约 33s 训练） | 0.0225 | 1.0227 | 0.9778 | 是 |
+
+训练终态 `train_loss=0.2597`（160 样本，80 步，`train_runtime_minutes=0.554`）。评测分数定义为 `score = exp(-eval_loss) = 1 / perplexity`（见 `training/evaluate_lora.py::compute_score`），`score >= LORASERVE_EVAL_THRESHOLD`（默认 0.5）即通过。
+
+### 2. 真实 adapter 多 LoRA parity（`benchmarks/lora_check.py`）
+
+```bash
+python benchmarks/lora_check.py --adapter-a data/runs/demo_support_qlora/adapter --adapter-b data/runs/demo_support_qlora/adapter \
+  --backend reference   # 以及默认 backend=triton（--skip-throughput）
+```
+
+- Triton SGMV 路径与参考 PyTorch 路径均为 **3/4** 匹配（`prompt[0]/prompt[2]/prompt[3]` 一致，`prompt[1]` 不一致）。
+- 对不一致项做逐层排查：`prompt[1]` 在 prefix 17 token 后首次分叉，前 16 个位置 logits 完全一致；分叉点 fp16 下 top-1 与 top-2 logits **完全相等**（`102169: 15.594, 100751: 15.594`，舍入打平），fp32 合并权重下 top-1 为 `100751`，与引擎（无合并、在线 LoRA 计算）top-1 一致——即差异来源于 fp16 平局取 argmax 顺序，而非常规数值误差。`--backend reference` 同样是 3/4，说明 Triton kernel 没有额外精度退化。
+- 样例自检（`lora_check.py --samples`）在 4 个 prompt 上：adapter 槽位分配 `a/ b/ none/ a` 正确，adapter 输出相对 base 改变 3/4。
+
+### 3. 真实端到端（API + worker + Postgres + Redis）
+
+启动 API 服务（`python -m engine.server`，`LORA_BACKEND=reference`），另起 `python -m engine.server.training_worker --once`：
+
+1. 上传 `data/demo_support_sft.jsonl`（名称 `demo_support_sft`，格式 `sft`）→ 201，`sample_count=200`。
+2. 提交训练任务 `adapter_name=demo_support_qlora_e2e`，hyperparams：`rank=8, lora_alpha=16, lora_dropout=0.05, epochs=2, learning_rate=0.0002, batch_size=4, max_seq_len=512, seed=42`。
+3. worker 真实执行 QLoRA 训练 + 评测并自动过门禁：任务 `SUCCEEDED`，`train_loss=0.2623`、`eval_loss=0.0279`、`score=0.9725`、`passed=true`、`steps=80`、`samples=160`、`held_out_samples=40`，从开始到完成约 71s（训练 0.765 分钟 + 评测）；adapter 自动置 `ACTIVE`，生成 `eval_runs` 记录。
+4. 推理验证（真实引擎）：
+   - 非流式 `model=demo_support_qlora_e2e` 返回 200（约 9.1s，prompt 62 / completion 96 tokens）；`model=base` 返回 200（37 completion tokens）。
+   - 流式 `"stream": true, "include_usage": true` 返回 200（约 6.3s，83 行 SSE 事件），`usage` 正常出现在最终 chunk。
+   - 训练后新上线的 adapter 在服务未重启时即可被 `adapter_name` 调用——验证了下面的懒加载修复。
+
+### 4. 修复：训练后上线 adapter 的懒加载
+
+原实现只在 API 启动时预加载当时已 `ACTIVE` 的 adapter；训练 worker 在另一个进程写入的新 adapter 推理时会找不到（400/失败），必须先重启服务。修复后：
+
+- `AdapterPool.has_adapter(adapter_id)` 判断是否已加载。
+- `Engine.ensure_adapter(path, *, adapter_id)`：已加载直接返回，否则 `load_adapter`。
+- `EngineWorker.ensure_adapter(adapter_id, path)` 在引擎线程内调用。
+- `/v1/chat/completions` 解析出 adapter 后先 `ensure_adapter`，加载失败返回 503 `adapter_unavailable`（`server_error`），且发生在配额预扣之前，不扣额度。
+- 测试：`tests/server/test_m4b.py` 断言 adapter 路由触发 `ensure_adapter`，新增加载失败 503 用例；`tests/test_engine_lora.py` 覆盖 `ensure_adapter` 幂等；全量 `pytest` 通过。
+
+顺带修复：`finish_training_job` 成功时同时写 `training_jobs.adapter_id`（旧列）与 `result_adapter_id`，使任务查询响应里的 `adapter_id` 不再为 `null`；`tests/server/test_m5.py` 已加断言。
+
+### 5. 产物与边界
+
+- 真实训练/评测产物在 `data/runs/`（已加入 `.gitignore`，含 adapter 配置、tokenizer、`metrics.json`、eval 结果与日志）；端到端证据在 `e2e_data/`（已忽略）。
+- 训练/评测均在 8GB 显存内完成（4bit QLoRA + max_seq_len 512）；端到端推理 `LORA_BACKEND=reference`（非 Triton），Triton 路径由 `lora_check` 单独验证为与参考路径同精度（见第 2 节）。

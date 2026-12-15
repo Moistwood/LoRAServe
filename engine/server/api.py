@@ -1286,6 +1286,18 @@ def create_app(
                     code="model_not_found",
                 )
             adapter_id = str(adapter_row["id"])
+            ensure_adapter = getattr(eng_worker, "ensure_adapter", None)
+            if ensure_adapter is not None:
+                try:
+                    await ensure_adapter(adapter_id, str(adapter_row["artifact_path"]))
+                except Exception as exc:
+                    logger.exception("adapter load failed adapter_id=%s", adapter_id)
+                    raise APIError(
+                        503,
+                        f"adapter {model!r} could not be loaded",
+                        error_type="server_error",
+                        code="adapter_unavailable",
+                    ) from exc
 
         tokenizer = eng_worker.tokenizer
         if tokenizer is None:

@@ -21,7 +21,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from training.dataset import detect_format, load_jsonl, sft_prompt_and_target
+from training.dataset import (
+    detect_format,
+    load_jsonl,
+    sft_prompt_and_target,
+    split_train_eval,
+)
 
 
 def _write_progress(path: str | None, value: float) -> None:
@@ -87,6 +92,11 @@ def build_training_dataset(
 
 def _load_base_model(base_model: str):
     """Load the base model + tokenizer, using 4-bit QLoRA on CUDA if possible."""
+    import os
+
+    # Transformers 5.x may try to pull fused rotary kernels from the HF Hub;
+    # disable that so offline/local checkpoints work on the pure torch path.
+    os.environ.setdefault("USE_HUB_KERNELS", "0")
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -257,11 +267,20 @@ def main(argv: list[str] | None = None) -> int:
     fmt = detect_format(samples)
     progress_path = spec.get("progress_path")
     _write_progress(progress_path, 0.0)
+    # Hold out the same eval split that ``training.evaluate_lora`` will score,
+    # so the reported score is measured on examples the adapter never trained on.
+    hyperparams = spec.get("hyperparams", {})
+    train_samples, _ = split_train_eval(
+        samples,
+        seed=int(hyperparams.get("seed", 0)),
+        eval_fraction=float(hyperparams.get("eval_fraction", 0.2)),
+    )
     if fmt == "dpo":
-        metrics = _train_dpo(spec, samples)
+        metrics = _train_dpo(spec, train_samples)
     else:
-        metrics = _train_sft(spec, samples)
+        metrics = _train_sft(spec, train_samples)
     metrics["format"] = fmt
+    metrics["held_out_samples"] = len(samples) - len(train_samples)
     metrics["base_model"] = spec["base_model"]
     output_dir = Path(spec["output_dir"])
     (output_dir / "metrics.json").write_text(json.dumps(metrics, indent=2))

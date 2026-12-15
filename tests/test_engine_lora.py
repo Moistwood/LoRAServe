@@ -381,6 +381,15 @@ class TestEngineLoRA(unittest.TestCase):
         with self.assertRaises(DuplicateAdapterError):
             engine.load_adapter(self.adapter_paths["a"], adapter_id="loaded-a")
 
+        # ensure_adapter is the idempotent path used by lazy API loading
+        self.assertTrue(pool.has_adapter("loaded-a"))
+        self.assertFalse(pool.has_adapter("missing-adapter"))
+        self.assertEqual(
+            engine.ensure_adapter(self.adapter_paths["a"], adapter_id="loaded-a"),
+            "loaded-a",
+        )
+        self.assertIn("model.layers.0.self_attn.q_proj", pool.module_names)
+
         loaded = load_lora_adapter(self.adapter_paths["a"], adapter_id="loaded-a")
         sequence = engine.add_request(
             Request(

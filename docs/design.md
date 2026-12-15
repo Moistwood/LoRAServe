@@ -242,6 +242,7 @@ delta[t, o] = scale * (X[t, :] @ A[s]^T) @ B[s]^T
 - 训练在子进程中执行，取消时先置 `cancel_requested=true`，worker 轮询到后终止子进程树并清理临时文件，任务转 `CANCELLED`（子进程无法响应则 `kill`）；
 - 训练成功后登记 adapter 为 `PENDING_EVAL`，再跑评测（结果写 `eval_runs`）：通过才置 `ACTIVE`，不通过置 `REJECTED`；同一 adapter 版本的评测可重跑；
 - `activate/deactivate` 只对已通过评测的版本生效；正在被推理引用的 adapter 由引擎侧的 `AdapterPool` 引用计数保护，不因控制面状态变化而被立即卸载。
+- 推理请求指定尚未加载的 adapter（例如训练 worker 在另一进程新写库、服务未重启）时，API 经 `Engine.ensure_adapter(path, adapter_id=...)` 在引擎线程内懒加载；加载失败返回 503 `adapter_unavailable`（`server_error`），且发生在配额预扣之前，不占用租户额度。`load_adapter` 对重复注册仍抛 `DuplicateAdapterError`，幂等入口由 `ensure_adapter` 提供。
 
 **可观测性**
 

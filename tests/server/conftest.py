@@ -111,6 +111,8 @@ class FakeWorker:
         self.stream_mid_error_after = 1
         self.stream_gate: asyncio.Event | None = None
         self.stream_handles: list[FakeGenerationStream] = []
+        self.ensured_adapters: list[dict[str, str]] = []
+        self.ensure_adapter_error: BaseException | None = None
         self.snapshot_value = WorkerSnapshot(
             running=True,
             num_running_sequences=1,
@@ -124,6 +126,11 @@ class FakeWorker:
 
     def is_running(self) -> bool:
         return self.running
+
+    async def ensure_adapter(self, adapter_id: str, path: str) -> None:
+        self.ensured_adapters.append({"adapter_id": adapter_id, "path": path})
+        if self.ensure_adapter_error is not None:
+            raise self.ensure_adapter_error
 
     async def snapshot(self) -> WorkerSnapshot:
         self.snapshot_value.running = self.running
