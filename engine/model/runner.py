@@ -17,12 +17,16 @@ the paged buffer. M3 replaces this hot path with the Triton kernels.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Any
 
 import torch
 
+from engine.cache.adapter_pool import AdapterPool
 from engine.cache.batched_kv_cache import BatchedPagedKVCache
 from engine.config import EngineConfig
+from engine.kernels.sgmv import HAS_TRITON
+from engine.model.lora import install_lora_adapters, lora_slot_context
 from engine.types import ForwardBatch, Sequence, SequenceRun
 
 __all__ = [
@@ -147,6 +151,10 @@ class ModelRunner:
         self.layer_types: list[str] = []
         self.eos_token_ids: set[int] = set()
         self.block_size = config.block_size
+        self.adapter_pool: AdapterPool | None = None
+        self.use_triton = False
+        self.lora_backend = "reference"
+        self._wrapped_modules: set[str] = set()
 
     # ------------------------------------------------------------------ loading
     def load(
@@ -233,6 +241,47 @@ class ModelRunner:
         else:
             self.eos_token_ids = set()
 
+    # --------------------------------------------------------------------- LoRA
+    def set_adapter_pool(self, pool: AdapterPool, *, use_triton: bool = False) -> None:
+        """Attach the adapter pool and install wrappers for its targeted modules.
+
+        ``use_triton=True`` selects the CUDA SGMV kernel when Triton and CUDA are
+        available; otherwise the reference path is used (``lora_backend``
+        records which one is active).
+        """
+        if self.model is None or self.device is None:
+            raise RuntimeError("ModelRunner.load() must be called before set_adapter_pool()")
+        if self.adapter_pool is not None and self.adapter_pool is not pool:
+            raise RuntimeError("a different adapter pool is already attached")
+        self.adapter_pool = pool
+        self.use_triton = bool(use_triton)
+        self.lora_backend = (
+            "triton"
+            if self.use_triton and self.device.type == "cuda" and HAS_TRITON
+            else "reference"
+        )
+        self.ensure_lora_adapters()
+
+    def ensure_lora_adapters(self) -> list[str]:
+        """Wrap any newly targeted ``nn.Linear`` modules for the attached pool."""
+        if self.adapter_pool is None or self.model is None:
+            return []
+        pending = [
+            name
+            for name in self.adapter_pool.module_names
+            if name not in self._wrapped_modules
+        ]
+        if not pending:
+            return []
+        installed = install_lora_adapters(
+            self.model,
+            self.adapter_pool,
+            use_triton=self.lora_backend == "triton",
+            skip_existing=True,
+        )
+        self._wrapped_modules.update(installed)
+        return installed
+
     # ------------------------------------------------------------------ forward
     def forward(self, batch: ForwardBatch) -> list[torch.Tensor]:
         """Run one batched forward step and return last-token logits per run.
@@ -293,7 +342,27 @@ class ModelRunner:
         # Qwen2Model indexes the mask dict by each layer's attention type.
         attention_mask = {layer_type: mask for layer_type in set(self.layer_types)}
 
-        with torch.inference_mode():
+        flat_slots: list[int] = []
+        has_adapter = False
+        for run in batch.runs:
+            slot = run.sequence.adapter_slot
+            if slot is None:
+                slot = -1
+            if slot >= 0:
+                has_adapter = True
+            flat_slots.extend([-1] * (max_q - run.num_tokens))
+            flat_slots.extend([slot] * run.num_tokens)
+
+        lora_context: Any = nullcontext()
+        if has_adapter:
+            if self.adapter_pool is None:
+                raise RuntimeError(
+                    "batch contains adapter tokens but no adapter pool is attached"
+                )
+            self.ensure_lora_adapters()
+            lora_context = lora_slot_context(flat_slots)
+
+        with lora_context, torch.inference_mode():
             outputs = self.model(
                 input_ids=input_ids,
                 position_ids=position_ids,

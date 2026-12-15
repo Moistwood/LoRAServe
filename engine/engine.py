@@ -17,6 +17,7 @@ from __future__ import annotations
 import random
 from typing import Any
 
+from engine.cache.adapter_pool import AdapterPool
 from engine.cache.block_manager import BlockManager
 from engine.config import EngineConfig
 from engine.sampling import sample_token
@@ -36,6 +37,8 @@ class Engine:
         config: EngineConfig | None = None,
         runner: Any = None,
         block_manager: BlockManager | None = None,
+        adapter_pool: AdapterPool | None = None,
+        use_triton: bool | None = None,
     ) -> None:
         self.config = config or EngineConfig()
         self.block_manager = block_manager or BlockManager(
@@ -49,10 +52,108 @@ class Engine:
         self.runner = runner
         self.scheduler = Scheduler(self.config, self.block_manager)
         self._sampling_generators: dict[str, Any] = {}
+        self._adapter_requests: dict[str, tuple[str, Sequence]] = {}
+        self.adapter_pool = adapter_pool
+        self.use_triton = (
+            self.config.lora_backend == "triton" if use_triton is None else bool(use_triton)
+        )
+        if adapter_pool is not None:
+            self._attach_adapter_pool()
 
     # ------------------------------------------------------------------ helpers
     def _eos_token_ids(self) -> set[int]:
         return set(getattr(self.runner, "eos_token_ids", set()) or set())
+
+    # ------------------------------------------------------------------- LoRA
+    def _attach_adapter_pool(self) -> None:
+        setter = getattr(self.runner, "set_adapter_pool", None)
+        if setter is None:
+            raise TypeError("runner does not support LoRA adapter pools")
+        setter(self.adapter_pool, use_triton=self.use_triton)
+
+    def _ensure_adapter_pool(self) -> AdapterPool:
+        if self.adapter_pool is not None:
+            return self.adapter_pool
+        if not hasattr(self.runner, "set_adapter_pool"):
+            raise TypeError("runner does not support LoRA adapter pools")
+        device = getattr(self.runner, "device", None) or "cpu"
+        dtype = getattr(self.runner, "dtype", None)
+        pool = AdapterPool(
+            self.config.max_loras, device=device, dtype=dtype
+        )
+        self.adapter_pool = pool
+        try:
+            self._attach_adapter_pool()
+        except BaseException:
+            self.adapter_pool = None
+            raise
+        return pool
+
+    def register_adapter(
+        self,
+        adapter_id: str,
+        weights: dict[str, tuple[Any, Any]],
+        *,
+        rank: int,
+        alpha: float,
+    ) -> None:
+        """Register LoRA weights in the pool and wrap any new target modules."""
+        pool = self._ensure_adapter_pool()
+        model = getattr(self.runner, "model", None)
+        if model is not None and hasattr(model, "get_submodule"):
+            import torch.nn as nn
+
+            from engine.model.lora import MultiLoRALinear
+
+            for module_name in weights:
+                try:
+                    module = model.get_submodule(module_name)
+                except AttributeError:
+                    raise ValueError(f"model has no module {module_name!r}") from None
+                if not isinstance(module, (nn.Linear, MultiLoRALinear)):
+                    raise TypeError(
+                        f"module {module_name!r} must be nn.Linear, got "
+                        f"{type(module).__name__}"
+                    )
+        pool.register(adapter_id, weights, rank=rank, alpha=alpha)
+        ensure = getattr(self.runner, "ensure_lora_adapters", None)
+        if ensure is not None:
+            ensure()
+
+    def load_adapter(self, path: str, *, adapter_id: str | None = None) -> str:
+        """Load a PEFT-format adapter directory, register it, and return its id."""
+        from engine.model.lora import load_lora_adapter
+
+        dtype = (
+            self.adapter_pool.dtype
+            if self.adapter_pool is not None
+            else getattr(self.runner, "dtype", None)
+        )
+        adapter = load_lora_adapter(path, adapter_id=adapter_id, dtype=dtype)
+        self.register_adapter(
+            adapter.adapter_id,
+            adapter.weights,
+            rank=adapter.rank,
+            alpha=adapter.alpha,
+        )
+        return adapter.adapter_id
+
+    def _release_sequence_adapter(self, sequence: Sequence) -> None:
+        entry = self._adapter_requests.pop(sequence.seq_id, None)
+        if entry is None:
+            return
+        adapter_id, _ = entry
+        if self.adapter_pool is not None:
+            self.adapter_pool.release(adapter_id)
+        sequence.adapter_slot = -1
+
+    def _release_all_adapters(self) -> None:
+        entries = list(self._adapter_requests.values())
+        self._adapter_requests.clear()
+        for adapter_id, sequence in entries:
+            if self.adapter_pool is not None:
+                self.adapter_pool.release(adapter_id)
+            sequence.adapter_slot = -1
 
     def _sample(self, sequence: Sequence, logits: Any) -> int:
         params = sequence.request.sampling_params
@@ -78,7 +179,26 @@ class Engine:
 
     # ------------------------------------------------------------------ request
     def add_request(self, request: Request) -> Sequence:
-        return self.scheduler.add_request(request)
+        adapter_id = request.adapter_id
+        slot = -1
+        if adapter_id is not None:
+            if self.adapter_pool is None:
+                raise ValueError(f"adapter {adapter_id!r} is not registered")
+            slot = self.adapter_pool.acquire(adapter_id)
+        try:
+            sequence = self.scheduler.add_request(request)
+        except BaseException:
+            if slot >= 0 and self.adapter_pool is not None:
+                self.adapter_pool.release(adapter_id)
+            raise
+        if slot >= 0:
+            if sequence.status is SequenceStatus.FINISHED:
+                # e.g. max_tokens == 0: nothing will run, release immediately.
+                self.adapter_pool.release(adapter_id)
+            else:
+                sequence.adapter_slot = slot
+                self._adapter_requests[sequence.seq_id] = (adapter_id, sequence)
+        return sequence
 
     # --------------------------------------------------------------------- step
     def step(self) -> StepOutput:
@@ -90,6 +210,7 @@ class Engine:
             schedule = self.scheduler.schedule()
         except BaseException:
             self.scheduler.abort_all()
+            self._release_all_adapters()
             self._sampling_generators.clear()
             raise
 
@@ -125,9 +246,11 @@ class Engine:
                 )
                 if token in eos_token_ids:
                     self.scheduler.finish(sequence, "stop")
+                    self._release_sequence_adapter(sequence)
                     finished.append(sequence)
                 elif sequence.num_generated_tokens >= max_new_tokens:
                     self.scheduler.finish(sequence, "length")
+                    self._release_sequence_adapter(sequence)
                     finished.append(sequence)
 
             return StepOutput(
@@ -139,6 +262,7 @@ class Engine:
             )
         except BaseException:
             self.scheduler.abort_all()
+            self._release_all_adapters()
             self._sampling_generators.clear()
             raise
 
@@ -156,5 +280,6 @@ class Engine:
 
         while sequence.status is not SequenceStatus.FINISHED:
             self.step()
+        self._release_sequence_adapter(sequence)
         self._sampling_generators.pop(sequence.seq_id, None)
         return sequence

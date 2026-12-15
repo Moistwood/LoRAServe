@@ -20,7 +20,7 @@ import math
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -29,7 +29,7 @@ from torch import nn
 from safetensors.torch import load_file
 
 from engine.cache.adapter_pool import AdapterPool
-from engine.kernels.sgmv import group_tokens_by_slot, sgmv_lora
+from engine.kernels.sgmv import group_tokens_by_slot, prepare_sgmv_metadata, sgmv_lora
 
 _PEFT_PREFIX = "base_model.model."
 _LORA_KEY_RE = re.compile(r"^(?P<module>.+)\.lora_(?P<which>[AB])(?:\.[^.]+)?\.weight$")
@@ -174,25 +174,94 @@ def load_lora_adapter(
     )
 
 
+@dataclass(frozen=True)
+class LoRAPlan:
+    """Per-forward LoRA routing metadata shared by every wrapped layer.
+
+    Token positions in ``token_indices`` are original flattened ``[batch, seq]``
+    positions, ordered by adapter slot segment.  The prepared device tensors are
+    cached per device so all LoRA layers in one forward pass reuse one H2D copy.
+    """
+
+    token_count: int
+    token_indices: tuple[int, ...]
+    seg_offsets: tuple[int, ...]
+    seg_ids: tuple[int, ...]
+    max_seg_len: int
+    _metadata: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]] = field(
+        default_factory=dict, compare=False, repr=False
+    )
+
+    @property
+    def has_active(self) -> bool:
+        return bool(self.token_indices)
+
+    def metadata(self, device: Any) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        key = str(device)
+        cached = self._metadata.get(key)
+        if cached is None:
+            cached = prepare_sgmv_metadata(
+                self.token_indices, self.seg_offsets, self.seg_ids, device
+            )
+            self._metadata[key] = cached
+        return cached
+
+
+def build_lora_plan(slot_ids: Sequence[int] | torch.Tensor | LoRAPlan) -> LoRAPlan:
+    """Group per-token adapter slots once for a whole forward pass."""
+    if isinstance(slot_ids, LoRAPlan):
+        return slot_ids
+    if isinstance(slot_ids, torch.Tensor):
+        slots = [int(slot) for slot in slot_ids.reshape(-1).tolist()]
+    else:
+        slots = list(slot_ids)
+    for slot in slots:
+        if not isinstance(slot, int) or isinstance(slot, bool) or slot < -1:
+            raise ValueError(f"slot id must be an int >= -1, got {slot!r}")
+
+    active_indices = [idx for idx, slot in enumerate(slots) if slot >= 0]
+    if not active_indices:
+        return LoRAPlan(
+            token_count=len(slots),
+            token_indices=(),
+            seg_offsets=(0,),
+            seg_ids=(),
+            max_seg_len=0,
+        )
+    active_slots = [slots[idx] for idx in active_indices]
+    local_indices, seg_offsets, seg_ids = group_tokens_by_slot(active_slots)
+    grouped_indices = tuple(active_indices[local] for local in local_indices)
+    max_seg_len = max(
+        seg_offsets[i + 1] - seg_offsets[i] for i in range(len(seg_ids))
+    )
+    return LoRAPlan(
+        token_count=len(slots),
+        token_indices=grouped_indices,
+        seg_offsets=tuple(seg_offsets),
+        seg_ids=tuple(seg_ids),
+        max_seg_len=max_seg_len,
+    )
+
+
 def multi_lora_linear(
     x: torch.Tensor,
     base_out: torch.Tensor,
     pool: AdapterPool,
     module_name: str,
-    slot_ids: Sequence[int],
+    slot_ids: Sequence[int] | torch.Tensor | LoRAPlan,
     *,
     use_triton: bool = False,
 ) -> torch.Tensor:
     """Multi-LoRA linear: ``base_out + scale * (x @ A.T) @ B.T``.
 
     ``x`` is ``[T, in]``, ``base_out`` is ``[T, out]`` and ``slot_ids`` has
-    one entry per token.  ``-1`` means "base model only" and is skipped;
-    non-negative ids are adapter slots in ``pool``.  Token order is preserved
-    in the output; tokens are grouped internally by slot through
-    :func:`group_tokens_by_slot`.
+    one entry per token (or is a pre-grouped :class:`LoRAPlan`).  ``-1`` means
+    "base model only" and is skipped; non-negative ids are adapter slots in
+    ``pool``.  Token order is preserved in the output.
 
     By default the pure-PyTorch reference path runs; with ``use_triton=True``
-    the optional CUDA SGMV kernel in :mod:`engine.kernels.sgmv` is used.
+    the optional CUDA SGMV kernel in :mod:`engine.kernels.sgmv` is used, with
+    routing metadata prepared once per forward pass.
     """
     if x.ndim != 2 or base_out.ndim != 2:
         raise ValueError("x and base_out must be 2-D")
@@ -200,46 +269,38 @@ def multi_lora_linear(
         raise ValueError(f"token count mismatch: x has {x.shape[0]}, base_out {base_out.shape[0]}")
     if x.dtype != base_out.dtype:
         raise ValueError(f"dtype mismatch: x {x.dtype}, base_out {base_out.dtype}")
-    if len(slot_ids) != x.shape[0]:
+    plan = build_lora_plan(slot_ids)
+    if plan.token_count != x.shape[0]:
         raise ValueError(
-            f"slot_ids length {len(slot_ids)} does not match token count {x.shape[0]}"
+            f"slot_ids length {plan.token_count} does not match token count {x.shape[0]}"
         )
-    for slot in slot_ids:
-        if not isinstance(slot, int) or isinstance(slot, bool) or slot < -1:
-            raise ValueError(f"slot id must be an int >= -1, got {slot!r}")
-
-    if x.shape[0] == 0:
+    if x.shape[0] == 0 or not plan.has_active:
         return base_out.clone()
-
-    active_indices = [idx for idx, slot in enumerate(slot_ids) if slot >= 0]
-    if not active_indices:
-        return base_out.clone()
-    active_slots = [int(slot_ids[idx]) for idx in active_indices]
-    token_indices, seg_offsets, seg_ids = group_tokens_by_slot(active_slots)
 
     if use_triton:
         if x.device.type != "cuda":
             raise RuntimeError("use_triton=True requires CUDA tensors")
-        original_indices = [active_indices[local] for local in token_indices]
+        token_idx, offsets, seg_ids, max_seg_len = plan.metadata(x.device)
         a_pool, b_pool = pool.module_pools(module_name)
         return sgmv_lora(
             x,
             base_out,
             a_pool,
             b_pool,
-            original_indices,
-            seg_offsets,
+            token_idx,
+            offsets,
             seg_ids,
             pool.slot_scales(),
             rank=pool.rank,
             inplace=False,
+            max_seg_len=max_seg_len,
         )
 
     result = base_out.clone()
-    for seg_i, slot in enumerate(seg_ids):
-        local_group = token_indices[seg_offsets[seg_i]:seg_offsets[seg_i + 1]]
-        original_indices = [active_indices[local] for local in local_group]
-        index = torch.tensor(original_indices, dtype=torch.long, device=x.device)
+    for seg_i, slot in enumerate(plan.seg_ids):
+        start = plan.seg_offsets[seg_i]
+        end = plan.seg_offsets[seg_i + 1]
+        index = torch.tensor(plan.token_indices[start:end], dtype=torch.long, device=x.device)
         a, b = pool.slot_weights(slot, module_name)
         a = a.to(device=x.device, dtype=x.dtype)
         b = b.to(device=x.device, dtype=x.dtype)
@@ -250,29 +311,25 @@ def multi_lora_linear(
     return result
 
 
-_ACTIVE_SLOT_IDS: ContextVar[tuple[int, ...] | None] = ContextVar(
-    "loraserve_active_slot_ids", default=None
+_ACTIVE_LORA_PLAN: ContextVar[LoRAPlan | None] = ContextVar(
+    "loraserve_active_lora_plan", default=None
 )
 
 
 @contextmanager
-def lora_slot_context(slot_ids: Sequence[int] | torch.Tensor | None):
+def lora_slot_context(slot_ids: Sequence[int] | torch.Tensor | LoRAPlan | None):
     """Bind per-token adapter slots for wrapped ``MultiLoRALinear`` layers.
 
     ``slot_ids`` follows flattened ``[batch, seq]`` row-major token order;
-    use ``-1`` for padding or base-model tokens.
+    use ``-1`` for padding or base-model tokens.  The grouping/metadata work is
+    done once here for the whole forward pass.
     """
-    if slot_ids is None:
-        value: tuple[int, ...] | None = None
-    elif isinstance(slot_ids, torch.Tensor):
-        value = tuple(int(slot) for slot in slot_ids.reshape(-1).tolist())
-    else:
-        value = tuple(int(slot) for slot in slot_ids)
-    token = _ACTIVE_SLOT_IDS.set(value)
+    plan = None if slot_ids is None else build_lora_plan(slot_ids)
+    token = _ACTIVE_LORA_PLAN.set(plan)
     try:
         yield
     finally:
-        _ACTIVE_SLOT_IDS.reset(token)
+        _ACTIVE_LORA_PLAN.reset(token)
 
 
 class MultiLoRALinear(nn.Module):
@@ -312,14 +369,14 @@ class MultiLoRALinear(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         base = self.base_layer(x)
-        slots = _ACTIVE_SLOT_IDS.get()
-        if slots is None or len(slots) == 0:
+        plan = _ACTIVE_LORA_PLAN.get()
+        if plan is None:
             return base
         token_count = x.numel() // x.shape[-1] if x.numel() > 0 else 0
-        if token_count != len(slots):
+        if token_count != plan.token_count:
             raise ValueError(
                 f"module {self.module_name!r} saw {token_count} tokens but slot context "
-                f"has {len(slots)} entries"
+                f"has {plan.token_count} entries"
             )
         x_2d = x.reshape(token_count, x.shape[-1])
         base_2d = base.reshape(token_count, base.shape[-1])
@@ -328,14 +385,18 @@ class MultiLoRALinear(nn.Module):
             base_2d,
             self.pool,
             self.module_name,
-            slots,
+            plan,
             use_triton=self.use_triton,
         )
         return out.reshape(base.shape)
 
 
 def install_lora_adapters(
-    model: nn.Module, pool: AdapterPool, *, use_triton: bool = False
+    model: nn.Module,
+    pool: AdapterPool,
+    *,
+    use_triton: bool = False,
+    skip_existing: bool = False,
 ) -> list[str]:
     """Replace targeted ``nn.Linear`` modules of ``model`` with wrappers.
 
@@ -343,19 +404,29 @@ def install_lora_adapters(
     ``model.layers.0.self_attn.q_proj``).  The replacement is validated before
     any module is mutated, so a failed call leaves the model untouched.
     ``use_triton=True`` routes every wrapped layer through the CUDA SGMV
-    kernel.
+    kernel.  With ``skip_existing=True`` modules already wrapped with the same
+    pool are kept (their backend flag is updated) instead of raising, which
+    lets new adapters add newly targeted modules incrementally.
     """
     module_names = pool.module_names
     if not module_names:
         raise ValueError("adapter pool has no registered modules")
     replacements: list[tuple[str, nn.Module, str, str, nn.Linear]] = []
+    existing: list[MultiLoRALinear] = []
     for module_name in module_names:
         try:
             module = model.get_submodule(module_name)
         except AttributeError:
             raise ValueError(f"model has no module {module_name!r}") from None
         if isinstance(module, MultiLoRALinear):
-            raise ValueError(f"module {module_name!r} is already wrapped")
+            if not skip_existing:
+                raise ValueError(f"module {module_name!r} is already wrapped")
+            if module.pool is not pool:
+                raise ValueError(
+                    f"module {module_name!r} is already wrapped with a different adapter pool"
+                )
+            existing.append(module)
+            continue
         if not isinstance(module, nn.Linear):
             raise TypeError(
                 f"module {module_name!r} must be nn.Linear, got {type(module).__name__}"
@@ -363,6 +434,8 @@ def install_lora_adapters(
         parent_path, _, attr = module_name.rpartition(".")
         parent = model.get_submodule(parent_path) if parent_path else model
         replacements.append((module_name, parent, attr, module_name, module))
+    for wrapper in existing:
+        wrapper.use_triton = use_triton
     for _, parent, attr, module_name, module in replacements:
         setattr(
             parent,

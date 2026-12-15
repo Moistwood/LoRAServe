@@ -156,9 +156,9 @@ class TestEngineFakeRunner(unittest.TestCase):
         self.assertEqual(len(first.generated_ids), 4)
         self.assertTrue(all(0 <= token < 4 for token in first.generated_ids))
 
-    def test_adapter_not_implemented(self) -> None:
+    def test_unregistered_adapter_rejected(self) -> None:
         engine = make_engine(ScriptedRunner([]))
-        with self.assertRaises(NotImplementedError):
+        with self.assertRaises(ValueError):
             engine.generate(make_request([1], adapter_id="demo"))
 
     def test_oom_during_growth_frees_allocated_blocks(self) -> None:

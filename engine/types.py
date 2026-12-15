@@ -68,6 +68,8 @@ class Sequence:
     status: SequenceStatus = SequenceStatus.WAITING
     generated_ids: list[int] = field(default_factory=list)
     finish_reason: str | None = None
+    # Adapter pool slot pinned for this sequence (-1 for base-model requests).
+    adapter_slot: int = -1
 
     @classmethod
     def from_request(cls, request: Request) -> "Sequence":

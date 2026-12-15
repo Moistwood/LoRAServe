@@ -17,6 +17,10 @@ class EngineConfig:
     max_model_len: int = 4096
     dtype: str = "float16"
     gpu_memory_utilization: float = 0.85
+    # Maximum number of LoRA adapters resident on the GPU at once.
+    max_loras: int = 8
+    # "reference" (pure PyTorch, any device) or "triton" (CUDA SGMV kernel).
+    lora_backend: str = "reference"
 
     def __post_init__(self) -> None:
         if self.block_size <= 0:
@@ -31,3 +35,7 @@ class EngineConfig:
             raise ValueError("max_model_len must be positive")
         if not 0.0 < self.gpu_memory_utilization <= 1.0:
             raise ValueError("gpu_memory_utilization must be in (0, 1]")
+        if self.max_loras <= 0:
+            raise ValueError("max_loras must be positive")
+        if self.lora_backend not in {"reference", "triton"}:
+            raise ValueError("lora_backend must be 'reference' or 'triton'")

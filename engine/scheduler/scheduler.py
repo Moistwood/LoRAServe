@@ -102,8 +102,6 @@ class Scheduler:
 
     # ---------------------------------------------------------------- request
     def add_request(self, request: Request) -> Sequence:
-        if request.adapter_id is not None:
-            raise NotImplementedError("LoRA adapters are planned for M3")
         prompt_len = len(request.prompt_ids)
         if prompt_len == 0:
             raise ValueError("prompt_ids must not be empty")
