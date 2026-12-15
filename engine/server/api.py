@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Query, Request
+from fastapi import Depends, FastAPI, File, Form, Query, Request, UploadFile
 from fastapi.responses import Response, StreamingResponse
 from starlette.datastructures import MutableHeaders
 
@@ -27,6 +27,13 @@ from engine.cache.block_manager import OutOfMemoryError
 from engine.server.auth import AuthContext, require_scope
 from engine.server.chat import decode_tokens, encode_prompt
 from engine.server.config import ServerSettings
+from engine.server.datasets import (
+    DATASET_FORMATS,
+    DATASET_NAME_RE,
+    DatasetValidationError,
+    validate_dataset,
+    write_dataset_file,
+)
 from engine.server.db import Database
 from engine.server.errors import APIError, install_error_handlers
 from engine.server.metrics import MetricsRegistry
@@ -38,9 +45,11 @@ from engine.server.quota import (
     month_bounds,
 )
 from engine.server.schemas import (
+    AdapterEvaluateRequest,
     AdapterRegisterRequest,
     ApiKeyCreateRequest,
     ChatCompletionRequest,
+    FineTuningJobCreateRequest,
     QuotaUpdateRequest,
     TenantCreateRequest,
     TenantUpdateRequest,
@@ -53,6 +62,7 @@ from engine.server.sse import (
     chat_completion_chunk,
     encode_sse,
 )
+from engine.server.training_worker import TrainingError, TrainingWorker
 from engine.server.worker import (
     EngineWorker,
     GenerationResult,
@@ -68,6 +78,8 @@ logger = logging.getLogger("loraserve.api")
 _require_admin = require_scope("admin")
 _require_control = require_scope("control")
 _require_inference = require_scope("inference")
+
+_TRAINING_JOB_STATUSES = ("QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED")
 
 
 # --------------------------------------------------------------------- helpers
@@ -578,11 +590,26 @@ def create_app(
             except Exception:  # noqa: BLE001
                 db_ok = False
         redis_ok = await _redis_up(request)
+        training_counts = None
+        training_lag = None
+        if db is not None:
+            try:
+                training_counts = await asyncio.wait_for(
+                    db.count_training_jobs_by_status(), timeout=1.0
+                )
+                training_lag = await asyncio.wait_for(
+                    db.training_heartbeat_lag_seconds(), timeout=1.0
+                )
+            except Exception:  # noqa: BLE001 - metrics must stay available
+                training_counts = None
+                training_lag = None
         body = registry.render(
             snapshot=snapshot,
             redis_up=redis_ok,
             db_up=db_ok,
             engine_running=engine_running,
+            training_counts=training_counts,
+            training_heartbeat_lag=training_lag,
         )
         return Response(
             content=body,
@@ -895,11 +922,17 @@ def create_app(
         request: Request,
         ctx: AuthContext = Depends(_require_control),
     ):
-        # NOTE(M5): the evaluation gate (latest eval_runs.passed == true) will be
-        # enforced here once training/evaluation produce adapters.
         db = _db(request)
+        await _adapter_check(db, ctx, adapter_id)
+        latest = await db.get_latest_eval_run(ctx.tenant_id, adapter_id)
+        if latest is None or not latest["passed"]:
+            raise APIError(
+                409,
+                "adapter has not passed evaluation and cannot be activated",
+                code="evaluation_not_passed",
+            )
         updated = await db.set_adapter_status(ctx.tenant_id, adapter_id, "ACTIVE")
-        if updated is None:
+        if updated is None:  # pragma: no cover - deleted between check and update
             raise APIError(
                 404, f"adapter not found: {adapter_id}", code="adapter_not_found"
             )
@@ -936,6 +969,249 @@ def create_app(
             metadata={"name": updated["name"], "version": updated["version"]},
         )
         return updated
+
+    # ----------------------------------------------------- datasets & training
+    @app.post("/v1/datasets", status_code=201)
+    async def upload_dataset(
+        request: Request,
+        name: str = Form(...),
+        format_: str = Form(..., alias="format"),
+        file: UploadFile = File(...),
+        ctx: AuthContext = Depends(_require_control),
+    ):
+        settings_: ServerSettings = request.app.state.settings
+        db = _db(request)
+        if not DATASET_NAME_RE.match(name):
+            raise APIError(
+                400,
+                "dataset name must be 1-64 chars of letters, digits, '.', '_' or "
+                "'-' and start with a letter or digit",
+                code="invalid_dataset_name",
+            )
+        if format_ not in DATASET_FORMATS:
+            raise APIError(
+                400,
+                f"format must be one of {', '.join(DATASET_FORMATS)}",
+                code="invalid_dataset_format",
+            )
+        limit = int(settings_.max_dataset_bytes)
+        content = await file.read(limit + 1)
+        if len(content) > limit:
+            raise APIError(
+                413,
+                f"dataset is larger than the {limit} byte limit",
+                code="dataset_too_large",
+            )
+        try:
+            sample_count, sha256 = validate_dataset(content, format_)
+        except DatasetValidationError as exc:
+            raise APIError(
+                400, str(exc), error_type="invalid_request_error", code="invalid_dataset"
+            ) from exc
+        dataset_id = uuid.uuid4()
+        path = write_dataset_file(
+            Path(settings_.datasets_dir).resolve(), str(dataset_id), content
+        )
+        row = await db.create_dataset(
+            tenant_id=ctx.tenant_id,
+            name=name,
+            fmt=format_,
+            sample_count=sample_count,
+            sha256=sha256,
+            size_bytes=len(content),
+            storage_path=str(path),
+        )
+        if row is None:
+            raise APIError(404, "tenant not found", code="tenant_not_found")
+        await _audit(
+            request,
+            tenant_id=ctx.tenant_id,
+            actor=ctx,
+            action="dataset.upload",
+            target_type="dataset",
+            target_id=str(row["id"]),
+            metadata={
+                "name": name,
+                "format": format_,
+                "sample_count": sample_count,
+                "size_bytes": len(content),
+            },
+        )
+        return row
+
+    @app.get("/v1/datasets")
+    async def list_datasets(
+        request: Request,
+        ctx: AuthContext = Depends(_require_control),
+    ):
+        rows = await _db(request).list_datasets(ctx.tenant_id)
+        return {"datasets": rows}
+
+    @app.post("/v1/fine_tuning/jobs", status_code=201)
+    async def create_fine_tuning_job(
+        body: FineTuningJobCreateRequest,
+        request: Request,
+        response: Response,
+        ctx: AuthContext = Depends(_require_control),
+    ):
+        settings_: ServerSettings = request.app.state.settings
+        db = _db(request)
+        dataset = await db.get_dataset(ctx.tenant_id, body.dataset_id)
+        if dataset is None:
+            raise APIError(
+                404,
+                f"dataset not found: {body.dataset_id}",
+                code="dataset_not_found",
+            )
+        result = await db.create_training_job(
+            tenant_id=ctx.tenant_id,
+            dataset_id=body.dataset_id,
+            base_model=body.base_model or settings_.model_name,
+            adapter_name=body.adapter_name,
+            hyperparams=dict(body.hyperparams),
+            client_token=body.client_token,
+        )
+        if result is None:
+            raise APIError(404, "tenant not found", code="tenant_not_found")
+        row, created = result
+        if not created:
+            response.status_code = 200
+            return row
+        await _audit(
+            request,
+            tenant_id=ctx.tenant_id,
+            actor=ctx,
+            action="training_job.create",
+            target_type="training_job",
+            target_id=str(row["id"]),
+            metadata={
+                "dataset_id": str(body.dataset_id),
+                "adapter_name": body.adapter_name,
+                "base_model": row["base_model"],
+            },
+        )
+        return row
+
+    @app.get("/v1/fine_tuning/jobs")
+    async def list_fine_tuning_jobs(
+        request: Request,
+        status: str | None = None,
+        limit: int = 100,
+        ctx: AuthContext = Depends(_require_control),
+    ):
+        if status is not None and status not in _TRAINING_JOB_STATUSES:
+            raise APIError(
+                400,
+                "status must be one of " + ", ".join(_TRAINING_JOB_STATUSES),
+                code="invalid_request",
+            )
+        rows = await _db(request).list_training_jobs(
+            ctx.tenant_id, status=status, limit=max(1, min(limit, 500))
+        )
+        return {"jobs": rows}
+
+    @app.get("/v1/fine_tuning/jobs/{job_id}")
+    async def get_fine_tuning_job(
+        job_id: uuid.UUID,
+        request: Request,
+        ctx: AuthContext = Depends(_require_control),
+    ):
+        row = await _db(request).get_training_job(ctx.tenant_id, job_id)
+        if row is None:
+            raise APIError(
+                404, f"training job not found: {job_id}", code="training_job_not_found"
+            )
+        return row
+
+    @app.post("/v1/fine_tuning/jobs/{job_id}/cancel")
+    async def cancel_fine_tuning_job(
+        job_id: uuid.UUID,
+        request: Request,
+        ctx: AuthContext = Depends(_require_control),
+    ):
+        db = _db(request)
+        row, outcome = await db.request_cancel_training_job(ctx.tenant_id, job_id)
+        if row is None or outcome == "not_found":
+            raise APIError(
+                404, f"training job not found: {job_id}", code="training_job_not_found"
+            )
+        if outcome == "terminal":
+            raise APIError(
+                409,
+                "training job is already in a terminal state",
+                code="job_not_cancellable",
+            )
+        await _audit(
+            request,
+            tenant_id=ctx.tenant_id,
+            actor=ctx,
+            action="training_job.cancel",
+            target_type="training_job",
+            target_id=str(job_id),
+            metadata={"outcome": outcome},
+        )
+        return row
+
+    @app.get("/admin/jobs")
+    async def admin_list_jobs(
+        request: Request,
+        tenant_id: uuid.UUID | None = None,
+        status: str | None = None,
+        limit: int = 100,
+        ctx: AuthContext = Depends(_require_admin),
+    ):
+        if status is not None and status not in _TRAINING_JOB_STATUSES:
+            raise APIError(
+                400,
+                "status must be one of " + ", ".join(_TRAINING_JOB_STATUSES),
+                code="invalid_request",
+            )
+        rows = await _db(request).list_training_jobs(
+            tenant_id, status=status, limit=max(1, min(limit, 500))
+        )
+        return {"jobs": rows}
+
+    @app.post("/v1/adapters/{adapter_id}/evaluate", status_code=201)
+    async def evaluate_adapter_version(
+        adapter_id: uuid.UUID,
+        body: AdapterEvaluateRequest,
+        request: Request,
+        ctx: AuthContext = Depends(_require_control),
+    ):
+        settings_: ServerSettings = request.app.state.settings
+        db = _db(request)
+        adapter = await _adapter_check(db, ctx, adapter_id)
+        dataset = await db.get_dataset(ctx.tenant_id, body.dataset_id)
+        if dataset is None:
+            raise APIError(
+                404,
+                f"dataset not found: {body.dataset_id}",
+                code="dataset_not_found",
+            )
+        worker = TrainingWorker(db, settings_)
+        try:
+            eval_run = await worker.evaluate_adapter(adapter, dataset)
+        except TrainingError as exc:
+            raise APIError(
+                500,
+                f"evaluation failed: {exc}",
+                error_type="server_error",
+                code="evaluation_failed",
+            ) from exc
+        await _audit(
+            request,
+            tenant_id=ctx.tenant_id,
+            actor=ctx,
+            action="adapter.evaluate",
+            target_type="adapter",
+            target_id=str(adapter_id),
+            metadata={
+                "dataset_id": str(body.dataset_id),
+                "score": eval_run["metrics"].get("score"),
+                "passed": eval_run["passed"],
+            },
+        )
+        return eval_run
 
     # -------------------------------------------------------------- inference
     @app.get("/v1/models")

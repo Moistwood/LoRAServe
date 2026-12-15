@@ -517,6 +517,13 @@ async def test_stream_routes_to_active_adapter(
     )
     assert resp.status_code == 201, resp.text
     adapter = resp.json()
+    await client.db.add_eval_run(
+        tenant_id=tenant["id"],
+        adapter_id=adapter["id"],
+        dataset_path="test-dataset",
+        metrics={"score": 0.9},
+        passed=True,
+    )
     resp = await client.post(f"/v1/adapters/{adapter['id']}/activate", headers=headers)
     assert resp.status_code == 200, resp.text
 
@@ -727,6 +734,13 @@ async def test_usage_endpoints_aggregate_and_isolate(
     )
     assert resp.status_code == 201, resp.text
     adapter = resp.json()
+    await client.db.add_eval_run(
+        tenant_id=tenant_a["id"],
+        adapter_id=adapter["id"],
+        dataset_path="test-dataset",
+        metrics={"score": 0.9},
+        passed=True,
+    )
     resp = await client.post(
         f"/v1/adapters/{adapter['id']}/activate", headers=headers_a
     )

@@ -25,8 +25,13 @@ serve = [
   "pydantic-settings>=2.2",
   "psycopg[binary,pool]>=3.2",
   "redis>=5.0",
+  "python-multipart>=0.0.9",
 ]
 train = [
+  "torch>=2.4",
+  "transformers>=4.44",
+  "accelerate>=0.33",
+  "safetensors>=0.4",
   "peft>=0.12",
   "bitsandbytes>=0.43",
   "datasets>=2.20",
@@ -53,4 +58,4 @@ target-version = "py310"
 
 [tool.ruff.lint.flake8-bugbear]
 # FastAPI's Depends() is a standard, side-effect-free dependency marker.
-extend-immutable-calls = ["fastapi.Depends"]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.File", "fastapi.Form"]

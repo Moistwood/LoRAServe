@@ -287,7 +287,7 @@ delta[t, o] = scale * (X[t, :] @ A[s]^T) @ B[s]^T
 | M2 | 连续批处理 + 分块 Prefill + 调度循环 | 吞吐优于串行；压测脚本可复跑 |
 | M3 | AdapterPool + SGMV（Triton kernel） | 混合适配器正确性通过；相对按适配器串行有吞吐提升 |
 | M4 | **平台控制面**：FastAPI + Postgres + Redis；租户/API Key/scope；模型与 adapter 注册；推理 API + SSE + 取消；限流 + 配额 + 用量流水；指标 | 多租户并发流式稳定；断连取消零泄漏；重复请求幂等；并发下配额不超发（M4A 已完成控制面/鉴权/租户 Key 配额/adapter 注册与上下线/`/v1/models`/非流式 chat；M4B 已完成 SSE/取消/慢客户端/Redis 限流配额结算/usage/幂等/`/v1/usage`/`/metrics`） |
-| M5 | **训练平台**：数据集上传、训练任务队列/worker/重试/取消、QLoRA 训练、adapter 版本、评测门禁 | 训练出的 adapter 通过评测后可被 API 调用；worker 崩溃可恢复；未通过评测不可上线 |
+| M5 | **训练平台**：数据集上传、训练任务队列/worker/重试/取消、QLoRA 训练、adapter 版本、评测门禁 | 训练出的 adapter 通过评测后可被 API 调用；worker 崩溃可恢复；未通过评测不可上线（M5 已完成数据集/任务队列与 worker 租约重试取消/训练与评测子进程/评测门禁/adapter 版本/手动重跑评测；真实 GPU QLoRA 训练因本机 `.venv` 缺 peft+bitsandbytes 未跑，用 fake 训练/评测脚本验收全链路，见 `docs/results.md`） |
 | M6 | 稳定性与运维：故障注入、压测、对账重建、管理 CLI、可选简单管理页、前缀缓存/公平调度/CUDA C++ 等 | 压测与恢复测试通过；数据可对账；按余力追加 |
 
 ### 6.1 三个月排期（12 周，按每周约 20 小时估算）
@@ -300,7 +300,7 @@ delta[t, o] = scale * (X[t, :] @ A[s]^T) @ B[s]^T
 | W3–4 | M3 AdapterPool + Triton SGMV | 在 WSL2 中验证 CUDA/Triton，多 LoRA 混合 batch 与逐个 HF+PEFT 输出一致，测加速比 |
 | W5–6 | M4A 控制面地基 + 非流式推理（已完成） | FastAPI 工程结构、WSL2 Postgres/Redis（docker compose）、鉴权/租户/Key、模型与 adapter 注册、`/v1/chat/completions` 非流式接入引擎、迁移脚本 |
 | W7 | M4B 流式与配额（已完成） | SSE、取消、慢客户端策略、Redis Lua 限流/配额/结算、usage 落库、幂等、`/metrics`、后端测试 |
-| W8–9 | M5 训练平台 | 数据集上传、任务表 + worker（SKIP LOCKED/租约/重试/取消）、QLoRA 训练子进程、adapter 版本、评测门禁、端到端“训练→评测→上线→推理” |
+| W8–9 | M5 训练平台（已完成） | 数据集上传、任务表 + worker（SKIP LOCKED/租约/重试/取消）、QLoRA 训练子进程、adapter 版本、评测门禁、端到端“训练→评测→上线→推理” |
 | W10 | 集成与压测 | 并发压测（流式/非流式/混合 adapter）、故障注入（Redis 挂、worker kill、客户端断连、OOM）、配额对账测试、性能结果 |
 | W11 | 文档与演示 | 更新 README/design/results、`.env.example`、docker-compose、演示脚本、管理 CLI、面试要点梳理 |
 | W12 | 缓冲与补测 | 还技术债/补边界测试；可选简单管理页或 M6 前缀缓存；模拟面试 |

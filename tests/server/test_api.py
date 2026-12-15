@@ -61,6 +61,19 @@ async def register_adapter(
     )
 
 
+async def pass_eval(
+    client: httpx.AsyncClient, tenant_id: str, adapter_id: str
+) -> None:
+    """Record a passing evaluation so the adapter may be activated."""
+    await client.db.add_eval_run(
+        tenant_id=tenant_id,
+        adapter_id=adapter_id,
+        dataset_path="test-dataset",
+        metrics={"score": 0.9},
+        passed=True,
+    )
+
+
 def chat_body(**overrides: Any) -> dict[str, Any]:
     body: dict[str, Any] = {
         "model": "base",
@@ -442,7 +455,14 @@ async def test_adapter_lifecycle(
     assert resp.status_code == 404
     assert resp.json()["error"]["code"] == "model_not_found"
 
-    # activate v1
+    # activate v1 (only after a passing evaluation)
+    not_passed = await client.post(
+        f"/v1/adapters/{adapter['id']}/activate", headers=control
+    )
+    assert not_passed.status_code == 409
+    assert not_passed.json()["error"]["code"] == "evaluation_not_passed"
+    await pass_eval(client, tenant["id"], adapter["id"])
+    await pass_eval(client, tenant["id"], adapter2["id"])
     resp = await client.post(f"/v1/adapters/{adapter['id']}/activate", headers=control)
     assert resp.status_code == 200
     assert resp.json()["status"] == "ACTIVE"
@@ -509,6 +529,7 @@ async def test_tenant_isolation(
 
     resp = await register_adapter(client, ctrl_a, name="lora-a")
     adapter_a = resp.json()
+    await pass_eval(client, t_a["id"], adapter_a["id"])
     resp = await client.post(
         f"/v1/adapters/{adapter_a['id']}/activate", headers=ctrl_a
     )
@@ -708,6 +729,7 @@ async def test_chat_routes_to_active_adapter(
         client, admin_headers, tenant["id"], ["control", "inference"]
     )
     adapter = (await register_adapter(client, control, name="lora-x")).json()
+    await pass_eval(client, tenant["id"], adapter["id"])
     await client.post(f"/v1/adapters/{adapter['id']}/activate", headers=control)
 
     resp = await client.post(
@@ -733,6 +755,7 @@ async def test_chat_maps_engine_errors(
         client, admin_headers, tenant["id"], ["inference", "control"]
     )
     adapter = (await register_adapter(client, headers, name="lora-err")).json()
+    await pass_eval(client, tenant["id"], adapter["id"])
     await client.post(f"/v1/adapters/{adapter['id']}/activate", headers=headers)
 
     cases = [

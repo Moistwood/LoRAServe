@@ -15,7 +15,7 @@
 - [x] M2 连续批处理 + 分块 Prefill + 调度循环（见 [docs/results.md](docs/results.md)）
 - [x] M3 适配器池 + Triton SGMV kernel + 引擎端到端多 LoRA 路由（见 [docs/results.md](docs/results.md)）
 - [x] M4 平台控制面：M4A 完成 FastAPI 控制面、租户/API Key/scope 鉴权、配额表 CRUD 与审计、adapter 注册/上下线与 `/v1/models`、非流式 `/v1/chat/completions`（接入引擎 worker）；M4B 完成 SSE 流式与取消/慢客户端策略、Redis Lua 限流/配额/结算、usage 流水、幂等、`/v1/usage`、`/metrics`
-- [ ] M5 训练平台：数据集上传、训练任务队列/worker/重试/取消、QLoRA、评测门禁、adapter 版本
+- [x] M5 训练平台：数据集上传/校验/落盘、训练任务队列与 worker（`SKIP LOCKED` 领取、租约回收、心跳、重试、取消耗子进程树）、QLoRA/LoRA 训练入口、评测子进程与门禁、adapter 版本（见 [docs/results.md](docs/results.md)）
 - [ ] M6 稳定性与运维：故障注入、压测、配额对账重建、管理 CLI（可选简单管理页）
 
 详细数据模型、接口清单与 12 周排期见 [docs/design.md](docs/design.md) 第 4、6 节。
@@ -135,7 +135,7 @@ wsl.exe -d Ubuntu -e bash -lc 'cd /mnt/d/loraserve && docker compose up -d'
 已实现接口：
 
 - 推理：`POST /v1/chat/completions`（非流式与 `stream=true` SSE；`model` 为 `base` 或本租户 `ACTIVE` adapter 名称；支持 `temperature/top_p/max_tokens/max_completion_tokens/stop/seed`、`stream_options.include_usage`、`client_request_id` 幂等；客户端断开或慢客户端会取消请求并按实际用量结算）、`GET /v1/models`、`GET /v1/usage`
-- 租户控制面：`POST/GET /v1/adapters`、`GET /v1/adapters/{id}`、`GET /v1/adapters/{id}/evaluations`（M4A 返回空列表）、`POST /v1/adapters/{id}/activate`、`POST /v1/adapters/{id}/deactivate`
+- 租户控制面：`POST/GET /v1/adapters`、`GET /v1/adapters/{id}`、`GET /v1/adapters/{id}/evaluations`（真实评测结果，M5）、`POST /v1/adapters/{id}/activate`、`POST /v1/adapters/{id}/deactivate`、`POST /v1/adapters/{id}/evaluate`（M5）
 - 管理（admin）：`POST/GET /admin/tenants`、`GET/PATCH /admin/tenants/{id}`、`PATCH /admin/tenants/{id}/quotas`、`POST /admin/tenants/{id}/keys`、`DELETE /admin/keys/{id}`、`GET /admin/usage`、`GET /admin/audit`
 - 运维：`GET /healthz`、`GET /readyz`（DB + Redis + 引擎线程就绪）、`GET /metrics`（Prometheus 文本格式）
 
@@ -168,6 +168,32 @@ curl http://127.0.0.1:8000/readyz
 curl http://127.0.0.1:8000/metrics
 ```
 
+### M5 验收（训练控制面 + 数据集 + 评测门禁）
+
+```bash
+# 1) 迁移（新增 datasets / training_jobs / eval_runs 与 adapter 评测相关列，见 migrations/0002_training.sql）
+./.venv/Scripts/python.exe -m engine.server.migrate
+
+# 2) 后端测试（含 M5 19 项；独立测试库 loraserve_test，会清空测试库）与 lint
+./.venv/Scripts/python.exe -m pytest tests/server -q
+./.venv/Scripts/python.exe -m ruff check engine/server tests/server
+
+# 3) 启动服务后，另起训练 worker（独立进程；单卡时注意与推理错峰）
+./.venv/Scripts/python.exe -m engine.server.training_worker
+# 只处理一个任务后退出（用于调试/脚本化）
+./.venv/Scripts/python.exe -m engine.server.training_worker --once
+```
+
+已实现接口：
+
+- 数据集：`POST /v1/datasets`（multipart：`name`、`format=sft|dpo|tool_call`、`file` 为 JSONL，单文件 ≤ `LORASERVE_MAX_DATASET_BYTES` 默认 50MB，按格式校验样本并计算 sha256）、`GET /v1/datasets`
+- 训练任务：`POST /v1/fine_tuning/jobs`（`adapter_name`、`dataset_id`、`base_model` 可省略默认取服务模型、`hyperparams` 仅允许 rank/lora_alpha/lora_dropout/epochs/learning_rate/batch_size/max_seq_len/seed 并带范围校验、`client_token` 幂等：重复提交返回同一任务且 HTTP 200）、`GET /v1/fine_tuning/jobs`（可带 `status`、`limit`）、`GET /v1/fine_tuning/jobs/{id}`、`POST /v1/fine_tuning/jobs/{id}/cancel`
+- 管理：`GET /admin/jobs`（可按 `tenant_id/status` 过滤）
+- 评测与上线：训练成功后自动进入评测（`training/evaluate_lora.py`，阈值 `LORASERVE_EVAL_THRESHOLD` 默认 0.5）：通过则 adapter 置 `ACTIVE` 并可由 `/v1/chat/completions` 以 `adapter_name` 调用，不通过置 `REJECTED`；`GET /v1/adapters/{id}/evaluations` 返回真实 `eval_runs`；`POST /v1/adapters/{id}/activate` 拒绝未通过评测的版本；`POST /v1/adapters/{id}/evaluate` 可对指定数据集重跑评测
+- 任务状态：`QUEUED → RUNNING → SUCCEEDED | FAILED | CANCELLED`；`FAILED` 在达到 `LORASERVE_MAX_TRAINING_ATTEMPTS`（默认 3）前可重试；worker 崩溃后超过 `LORASERVE_TRAINING_LEASE_SECONDS`（默认 30s）的 `RUNNING` 任务被回收并重试
+
+说明：训练/评测在子进程中执行，Windows 原生事件循环（psycopg 需要 `SelectorEventLoop`）不支持 `asyncio` 子进程，因此 worker 用 `subprocess.Popen` + 线程轮询/终止（Windows 用 `taskkill /F /T`，POSIX 用进程组 kill），兼顾两个平台。真实 QLoRA 训练需要 torch(CUDA)+peft+bitsandbytes+datasets，本机 `.venv` 未安装 peft/bitsandbytes，离线验收用 fake 训练/评测脚本覆盖 worker 全链路（租约/重试/取消/门禁/异常），真实 GPU 训练需在 WSL2/GPU 环境执行。
+
 ## 目录结构
 
 ```
@@ -175,7 +201,8 @@ loraserve/
 ├─ docker-compose.yml        # 本地 Postgres 16 + Redis 7（M4）
 ├─ .env.example              # 环境变量模板（M4）
 ├─ migrations/
-│  └─ 0001_init.sql          # 初始 9 张业务表（M4A）
+│  ├─ 0001_init.sql          # 初始 9 张业务表（M4A）
+│  └─ 0002_training.sql      # 训练平台：datasets / training_jobs / eval_runs / adapter 评测列（M5）
 ├─ engine/
 │  ├─ config.py              # EngineConfig
 │  ├─ types.py               # Request / Sequence / SamplingParams / StepOutput
@@ -206,13 +233,17 @@ loraserve/
 │     ├─ security.py         # API Key 生成与哈希（M4A）
 │     ├─ bootstrap.py        # 创建首个租户与 admin Key（M4A）
 │     ├─ quota.py            # 多租户 token 配额、限流与幂等存储（Redis Lua，M4B）
-│     ├─ metrics.py          # Prometheus 指标注册与渲染（M4B）
+│     ├─ metrics.py          # Prometheus 指标注册与渲染（M4B/M5）
 │     ├─ sse.py              # SSE 编码、StopSequenceFilter、token 编码缓存（M4B）
-│     └─ worker.py           # 引擎线程桥接、SSE 流式与取消（M4A/M4B）
+│     ├─ worker.py           # 引擎线程桥接、SSE 流式与取消（M4A/M4B）
+│     ├─ datasets.py         # 数据集 JSONL 校验、sha256 与落盘（M5）
+│     └─ training_worker.py  # 训练任务领取/租约回收/心跳/子进程训练与评测/门禁（M5）
 ├─ training/
-│  └─ train_lora.py          # QLoRA 训练入口（M5）
+│  ├─ dataset.py             # JSONL 读取、格式探测与 sft/dpo/tool_call 样本解析（M5）
+│  ├─ train_lora.py          # QLoRA/LoRA 训练入口（M5）
+│  └─ evaluate_lora.py       # adapter 评测与打分（M5）
 ├─ tests/
-│  ├─ server/                # 后端 API / DB / 配额 / SSE 测试（M4，需 Postgres + Redis）
+│  ├─ server/                # 后端 API / DB / 配额 / SSE / 训练平台测试（M4/M5，需 Postgres + Redis）
 │  └─ test_worker.py         # 真实 EngineWorker / Engine.cancel 测试（M4B）
 ├─ benchmarks/
 │  ├─ baseline.py            # M0 HF 基线

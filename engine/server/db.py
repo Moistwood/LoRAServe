@@ -29,6 +29,21 @@ ADAPTER_COLUMNS = (
 AUDIT_COLUMNS = (
     "id, tenant_id, actor_key_id, action, target_type, target_id, metadata, created_at"
 )
+DATASET_COLUMNS = (
+    "id, tenant_id, name, format, sample_count, sha256, size_bytes, storage_path, "
+    "created_at"
+)
+TRAINING_JOB_COLUMNS = (
+    "id, tenant_id, base_model, adapter_name, dataset_id, adapter_id, status, "
+    "hyperparams, config, metrics, progress, error, attempts, cancel_requested, "
+    "heartbeat_at, result_adapter_id, client_token, created_at, started_at, "
+    "finished_at, updated_at"
+)
+EVAL_RUN_COLUMNS = "id, tenant_id, adapter_id, dataset_path, metrics, passed, created_at"
+
+
+def _qualified(columns: str, alias: str) -> str:
+    return ", ".join(f"{alias}.{name.strip()}" for name in columns.split(","))
 
 
 class Database:
@@ -518,3 +533,435 @@ class Database:
                 for group in groups
             ],
         }
+
+    # ----------------------------------------------------------------- datasets
+    async def create_dataset(
+        self,
+        *,
+        tenant_id: uuid.UUID,
+        name: str,
+        fmt: str,
+        sample_count: int,
+        sha256: str,
+        size_bytes: int,
+        storage_path: str,
+    ) -> dict[str, Any] | None:
+        """Insert a dataset; returns None when the tenant does not exist."""
+        async with self.connection() as conn:
+            cur = await conn.execute(
+                "SELECT 1 AS ok FROM tenants WHERE id = %s", (tenant_id,)
+            )
+            if await cur.fetchone() is None:
+                return None
+            try:
+                cur = await conn.execute(
+                    "INSERT INTO datasets (id, tenant_id, name, format, sample_count, "
+                    "sha256, size_bytes, storage_path) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
+                    f"RETURNING {DATASET_COLUMNS}",
+                    (
+                        uuid.uuid4(),
+                        tenant_id,
+                        name,
+                        fmt,
+                        int(sample_count),
+                        sha256,
+                        int(size_bytes),
+                        storage_path,
+                    ),
+                )
+            except psycopg.errors.UniqueViolation as exc:
+                raise ConflictError(f"dataset name already exists: {name}") from exc
+            return await cur.fetchone()
+
+    async def list_datasets(self, tenant_id: uuid.UUID) -> list[dict[str, Any]]:
+        async with self.connection() as conn:
+            cur = await conn.execute(
+                f"SELECT {DATASET_COLUMNS} FROM datasets WHERE tenant_id = %s "
+                "ORDER BY created_at DESC, name ASC",
+                (tenant_id,),
+            )
+            return list(await cur.fetchall())
+
+    async def get_dataset(
+        self, tenant_id: uuid.UUID, dataset_id: uuid.UUID
+    ) -> dict[str, Any] | None:
+        async with self.connection() as conn:
+            cur = await conn.execute(
+                f"SELECT {DATASET_COLUMNS} FROM datasets "
+                "WHERE tenant_id = %s AND id = %s",
+                (tenant_id, dataset_id),
+            )
+            return await cur.fetchone()
+
+    # ------------------------------------------------------------ training jobs
+    async def _find_job_by_token(
+        self,
+        conn: psycopg.AsyncConnection,
+        tenant_id: uuid.UUID,
+        client_token: str,
+    ) -> dict[str, Any] | None:
+        cur = await conn.execute(
+            f"SELECT {TRAINING_JOB_COLUMNS} FROM training_jobs "
+            "WHERE tenant_id = %s AND client_token = %s",
+            (tenant_id, client_token),
+        )
+        return await cur.fetchone()
+
+    async def create_training_job(
+        self,
+        *,
+        tenant_id: uuid.UUID,
+        dataset_id: uuid.UUID,
+        base_model: str,
+        adapter_name: str,
+        hyperparams: dict[str, Any],
+        client_token: str | None = None,
+    ) -> tuple[dict[str, Any], bool] | None:
+        """Create a QUEUED job; returns ``(row, created)``.
+
+        ``client_token`` makes the submission idempotent per tenant: an existing
+        job with the same token is returned with ``created=False``. Returns None
+        when the tenant does not exist.
+        """
+        async with self.connection() as conn:
+            cur = await conn.execute(
+                "SELECT 1 AS ok FROM tenants WHERE id = %s", (tenant_id,)
+            )
+            if await cur.fetchone() is None:
+                return None
+            if client_token is not None:
+                existing = await self._find_job_by_token(
+                    conn, tenant_id, client_token
+                )
+                if existing is not None:
+                    return existing, False
+            try:
+                cur = await conn.execute(
+                    "INSERT INTO training_jobs (id, tenant_id, dataset_id, "
+                    "base_model, adapter_name, hyperparams, config, client_token) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
+                    f"RETURNING {TRAINING_JOB_COLUMNS}",
+                    (
+                        uuid.uuid4(),
+                        tenant_id,
+                        dataset_id,
+                        base_model,
+                        adapter_name,
+                        Jsonb(hyperparams),
+                        Jsonb(hyperparams),
+                        client_token,
+                    ),
+                )
+                row = await cur.fetchone()
+                assert row is not None
+                return row, True
+            except psycopg.errors.UniqueViolation as exc:
+                if client_token is None:
+                    raise ConflictError("could not create training job") from exc
+                existing = await self._find_job_by_token(
+                    conn, tenant_id, client_token
+                )
+                if existing is None:
+                    raise
+                return existing, False
+
+    async def get_training_job(
+        self,
+        tenant_id: uuid.UUID | None,
+        job_id: uuid.UUID,
+    ) -> dict[str, Any] | None:
+        """Fetch one job (tenant-scoped unless ``tenant_id`` is None for admin)."""
+        async with self.connection() as conn:
+            cur = await conn.execute(
+                f"SELECT {TRAINING_JOB_COLUMNS} FROM training_jobs "
+                "WHERE id = %s AND (%s::uuid IS NULL OR tenant_id = %s::uuid)",
+                (job_id, tenant_id, tenant_id),
+            )
+            return await cur.fetchone()
+
+    async def list_training_jobs(
+        self,
+        tenant_id: uuid.UUID | None,
+        *,
+        status: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """List jobs newest first, with ``tenant_name`` for the admin view."""
+        async with self.connection() as conn:
+            cur = await conn.execute(
+                "SELECT j.*, t.name AS tenant_name FROM training_jobs j "
+                "JOIN tenants t ON t.id = j.tenant_id "
+                "WHERE (%s::uuid IS NULL OR j.tenant_id = %s::uuid) "
+                "AND (%s::text IS NULL OR j.status = %s::text) "
+                "ORDER BY j.created_at DESC, j.id DESC LIMIT %s",
+                (tenant_id, tenant_id, status, status, limit),
+            )
+            return list(await cur.fetchall())
+
+    async def request_cancel_training_job(
+        self,
+        tenant_id: uuid.UUID,
+        job_id: uuid.UUID,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Request cancellation.
+
+        Returns ``(job_row, outcome)`` where outcome is one of ``not_found``,
+        ``terminal``, ``cancelled`` (QUEUED jobs are cancelled immediately) or
+        ``cancel_requested`` (RUNNING jobs are stopped by their worker).
+        """
+        async with self.connection() as conn, conn.transaction():
+            cur = await conn.execute(
+                "SELECT id, status FROM training_jobs "
+                "WHERE tenant_id = %s AND id = %s FOR UPDATE",
+                (tenant_id, job_id),
+            )
+            current = await cur.fetchone()
+            if current is None:
+                return None, "not_found"
+            if current["status"] in {"SUCCEEDED", "FAILED", "CANCELLED"}:
+                cur = await conn.execute(
+                    f"SELECT {TRAINING_JOB_COLUMNS} FROM training_jobs WHERE id = %s",
+                    (job_id,),
+                )
+                return await cur.fetchone(), "terminal"
+            if current["status"] == "QUEUED":
+                cur = await conn.execute(
+                    "UPDATE training_jobs SET status = 'CANCELLED', "
+                    "cancel_requested = true, error = 'cancelled', "
+                    "finished_at = now(), updated_at = now() "
+                    f"WHERE id = %s RETURNING {TRAINING_JOB_COLUMNS}",
+                    (job_id,),
+                )
+                return await cur.fetchone(), "cancelled"
+            cur = await conn.execute(
+                "UPDATE training_jobs SET cancel_requested = true, "
+                "updated_at = now() "
+                f"WHERE id = %s RETURNING {TRAINING_JOB_COLUMNS}",
+                (job_id,),
+            )
+            return await cur.fetchone(), "cancel_requested"
+
+    # -------------------------------------------------------------- evaluation
+    async def add_eval_run(
+        self,
+        *,
+        tenant_id: uuid.UUID,
+        adapter_id: uuid.UUID,
+        dataset_path: str,
+        metrics: dict[str, Any],
+        passed: bool,
+    ) -> dict[str, Any]:
+        async with self.connection() as conn:
+            cur = await conn.execute(
+                "INSERT INTO eval_runs (id, tenant_id, adapter_id, dataset_path, "
+                "metrics, passed) VALUES (%s, %s, %s, %s, %s, %s) "
+                f"RETURNING {EVAL_RUN_COLUMNS}",
+                (
+                    uuid.uuid4(),
+                    tenant_id,
+                    adapter_id,
+                    dataset_path,
+                    Jsonb(metrics or {}),
+                    bool(passed),
+                ),
+            )
+            row = await cur.fetchone()
+            assert row is not None
+            return row
+
+    async def get_latest_eval_run(
+        self, tenant_id: uuid.UUID, adapter_id: uuid.UUID
+    ) -> dict[str, Any] | None:
+        async with self.connection() as conn:
+            cur = await conn.execute(
+                f"SELECT {EVAL_RUN_COLUMNS} FROM eval_runs "
+                "WHERE tenant_id = %s AND adapter_id = %s "
+                "ORDER BY created_at DESC, id DESC LIMIT 1",
+                (tenant_id, adapter_id),
+            )
+            return await cur.fetchone()
+
+    # --------------------------------------------------------------- training worker
+    async def recover_stale_training_jobs(
+        self, *, lease_seconds: float, max_attempts: int
+    ) -> list[dict[str, Any]]:
+        """Requeue or fail RUNNING jobs whose worker heartbeat is stale.
+
+        Returns the affected rows (new statuses). Jobs that already requested
+        cancellation become CANCELLED; jobs at ``max_attempts`` become FAILED;
+        the rest go back to QUEUED for another attempt.
+        """
+        async with self.connection() as conn:
+            cur = await conn.execute(
+                "UPDATE training_jobs SET "
+                "status = CASE WHEN cancel_requested THEN 'CANCELLED' "
+                "WHEN attempts >= %s THEN 'FAILED' ELSE 'QUEUED' END, "
+                "error = CASE WHEN cancel_requested THEN 'cancelled' "
+                "WHEN attempts >= %s THEN 'lease expired after max attempts' "
+                "ELSE error END, "
+                "finished_at = CASE WHEN cancel_requested OR attempts >= %s "
+                "THEN now() ELSE NULL END, "
+                "heartbeat_at = NULL, updated_at = now() "
+                "WHERE status = 'RUNNING' AND heartbeat_at IS NOT NULL "
+                "AND heartbeat_at < now() - make_interval(secs => %s) "
+                f"RETURNING {TRAINING_JOB_COLUMNS}",
+                (max_attempts, max_attempts, max_attempts, lease_seconds),
+            )
+            return list(await cur.fetchall())
+
+    async def claim_training_job(
+        self, *, lease_seconds: float, max_attempts: int
+    ) -> dict[str, Any] | None:
+        """Recover stale jobs and atomically claim the oldest QUEUED one."""
+        await self.recover_stale_training_jobs(
+            lease_seconds=lease_seconds, max_attempts=max_attempts
+        )
+        returning = _qualified(TRAINING_JOB_COLUMNS, "j")
+        async with self.connection() as conn, conn.transaction():
+            cur = await conn.execute(
+                "WITH next AS ("
+                " SELECT id FROM training_jobs WHERE status = 'QUEUED' "
+                " ORDER BY created_at ASC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED"
+                ") "
+                "UPDATE training_jobs j SET status = 'RUNNING', "
+                "started_at = COALESCE(j.started_at, now()), heartbeat_at = now(), "
+                "attempts = j.attempts + 1, error = NULL, updated_at = now() "
+                "FROM next WHERE j.id = next.id "
+                f"RETURNING {returning}",
+            )
+            return await cur.fetchone()
+
+    async def heartbeat_training_job(
+        self, job_id: uuid.UUID, expected_attempts: int
+    ) -> bool:
+        async with self.connection() as conn:
+            cur = await conn.execute(
+                "UPDATE training_jobs SET heartbeat_at = now(), updated_at = now() "
+                "WHERE id = %s AND status = 'RUNNING' AND attempts = %s "
+                "RETURNING id",
+                (job_id, expected_attempts),
+            )
+            return await cur.fetchone() is not None
+
+    async def is_training_cancel_requested(
+        self, job_id: uuid.UUID, expected_attempts: int
+    ) -> bool:
+        """True when the job asked for cancellation or is no longer ours."""
+        async with self.connection() as conn:
+            cur = await conn.execute(
+                "SELECT cancel_requested FROM training_jobs "
+                "WHERE id = %s AND status = 'RUNNING' AND attempts = %s",
+                (job_id, expected_attempts),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return True
+            return bool(row["cancel_requested"])
+
+    async def update_training_progress(
+        self, job_id: uuid.UUID, progress: float, expected_attempts: int
+    ) -> None:
+        clamped = min(1.0, max(0.0, float(progress)))
+        async with self.connection() as conn:
+            await conn.execute(
+                "UPDATE training_jobs SET progress = %s, heartbeat_at = now(), "
+                "updated_at = now() "
+                "WHERE id = %s AND status = 'RUNNING' AND attempts = %s",
+                (clamped, job_id, expected_attempts),
+            )
+
+    async def finish_training_job(
+        self,
+        job_id: uuid.UUID,
+        *,
+        status: str,
+        error: str | None = None,
+        metrics: dict[str, Any] | None = None,
+        result_adapter_id: uuid.UUID | None = None,
+        expected_attempts: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Finalize a RUNNING job (attempt-guarded CAS).
+
+        Returns None when the job is no longer RUNNING for this attempt (for
+        example it was reclaimed by another worker).
+        """
+        if status not in {"SUCCEEDED", "FAILED", "CANCELLED"}:
+            raise ValueError(f"invalid final job status: {status!r}")
+        async with self.connection() as conn:
+            cur = await conn.execute(
+                "UPDATE training_jobs SET status = %s, error = %s, "
+                "metrics = COALESCE(%s, metrics), result_adapter_id = %s, "
+                "progress = CASE WHEN %s = 'SUCCEEDED' THEN 1.0 ELSE progress END, "
+                "finished_at = now(), updated_at = now() "
+                "WHERE id = %s AND status = 'RUNNING' "
+                "AND (%s::int IS NULL OR attempts = %s::int) "
+                f"RETURNING {TRAINING_JOB_COLUMNS}",
+                (
+                    status,
+                    error,
+                    Jsonb(metrics) if metrics is not None else None,
+                    result_adapter_id,
+                    status,
+                    job_id,
+                    expected_attempts,
+                    expected_attempts,
+                ),
+            )
+            return await cur.fetchone()
+
+    async def fail_training_attempt(
+        self,
+        job_id: uuid.UUID,
+        *,
+        error: str,
+        max_attempts: int,
+        expected_attempts: int,
+    ) -> dict[str, Any] | None:
+        """Record a failed attempt: requeue while attempts remain, else FAILED."""
+        async with self.connection() as conn, conn.transaction():
+            cur = await conn.execute(
+                "SELECT id, attempts, cancel_requested, tenant_id FROM training_jobs "
+                "WHERE id = %s AND status = 'RUNNING' FOR UPDATE",
+                (job_id,),
+            )
+            current = await cur.fetchone()
+            if current is None or current["attempts"] != expected_attempts:
+                return None
+            if current["cancel_requested"]:
+                new_status, finished, new_error = "CANCELLED", True, "cancelled"
+            elif expected_attempts >= max_attempts:
+                new_status, finished, new_error = "FAILED", True, error
+            else:
+                new_status, finished, new_error = "QUEUED", False, error
+            cur = await conn.execute(
+                "UPDATE training_jobs SET status = %s, error = %s, "
+                "finished_at = CASE WHEN %s::boolean THEN now() ELSE NULL END, "
+                "heartbeat_at = NULL, "
+                "progress = CASE WHEN %s = 'QUEUED' THEN 0.0 ELSE progress END, "
+                "updated_at = now() WHERE id = %s "
+                f"RETURNING {TRAINING_JOB_COLUMNS}",
+                (new_status, new_error, finished, new_status, job_id),
+            )
+            return await cur.fetchone()
+
+    async def count_training_jobs_by_status(self) -> dict[str, int]:
+        async with self.connection() as conn:
+            cur = await conn.execute(
+                "SELECT status, COUNT(*)::bigint AS count FROM training_jobs "
+                "GROUP BY status"
+            )
+            return {row["status"]: int(row["count"]) for row in await cur.fetchall()}
+
+    async def training_heartbeat_lag_seconds(self) -> float | None:
+        """Seconds since the most recent heartbeat of any RUNNING job."""
+        async with self.connection() as conn:
+            cur = await conn.execute(
+                "SELECT EXTRACT(EPOCH FROM (now() - MAX(heartbeat_at)))"
+                "::double precision AS lag FROM training_jobs "
+                "WHERE status = 'RUNNING'"
+            )
+            row = await cur.fetchone()
+            if row is None or row["lag"] is None:
+                return None
+            return float(row["lag"])

@@ -39,6 +39,16 @@ class ServerSettings(BaseSettings):
     adapters_dir: Path = Path("adapters")
     default_max_tokens: int = 256
 
+    # Training platform (M5).
+    datasets_dir: Path = Path("datasets")
+    training_runs_dir: Path = Path("training_runs")
+    max_dataset_bytes: int = 50 * 1024 * 1024
+    max_training_attempts: int = 3
+    training_lease_seconds: float = 30.0
+    training_poll_interval: float = 2.0
+    training_heartbeat_interval: float = 10.0
+    eval_threshold: float = 0.5
+
     # Default quotas for new tenants.
     default_monthly_token_limit: int = 1_000_000
     default_rpm_limit: int = 60

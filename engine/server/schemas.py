@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import uuid
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -78,6 +79,87 @@ class AdapterRegisterRequest(BaseModel):
         if not value:
             raise ValueError("artifact_path must not be blank")
         return value
+
+
+_TRAINING_HYPERPARAM_BOUNDS: dict[str, tuple[float, float, bool]] = {
+    # key: (minimum, maximum, integer_only)
+    "rank": (1, 256, True),
+    "lora_alpha": (1, 512, True),
+    "lora_dropout": (0.0, 0.5, False),
+    "epochs": (0.01, 20.0, False),
+    "learning_rate": (1e-6, 1e-1, False),
+    "batch_size": (1, 64, True),
+    "max_seq_len": (8, 8192, True),
+    "seed": (0, 4294967295, True),
+}
+_TRAINING_HYPERPARAMS = frozenset(_TRAINING_HYPERPARAM_BOUNDS)
+
+
+class FineTuningJobCreateRequest(BaseModel):
+    adapter_name: str = Field(min_length=1, max_length=64)
+    dataset_id: uuid.UUID
+    base_model: str | None = Field(default=None, max_length=256)
+    hyperparams: dict[str, Any] = Field(default_factory=dict)
+    client_token: str | None = None
+
+    @field_validator("adapter_name")
+    @classmethod
+    def _valid_adapter_name(cls, value: str) -> str:
+        if not _ADAPTER_NAME_RE.match(value):
+            raise ValueError(
+                "adapter_name must start with a letter or digit and contain only "
+                "letters, digits, '.', '_' or '-' (max 64 chars)"
+            )
+        return value
+
+    @field_validator("base_model")
+    @classmethod
+    def _valid_base_model(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            raise ValueError("base_model must not be blank")
+        return value
+
+    @field_validator("client_token")
+    @classmethod
+    def _valid_client_token(cls, value: str | None) -> str | None:
+        if value is not None and not _CLIENT_REQUEST_ID_RE.match(value):
+            raise ValueError(
+                "client_token must be 1-128 characters of [A-Za-z0-9_.:-]"
+            )
+        return value
+
+    @field_validator("hyperparams")
+    @classmethod
+    def _valid_hyperparams(cls, value: dict[str, Any]) -> dict[str, Any]:
+        unknown = sorted(set(value) - _TRAINING_HYPERPARAMS)
+        if unknown:
+            raise ValueError(
+                "unsupported hyperparams: "
+                + ", ".join(unknown)
+                + " (allowed: "
+                + ", ".join(sorted(_TRAINING_HYPERPARAMS))
+                + ")"
+            )
+        for key, (low, high, integer_only) in _TRAINING_HYPERPARAM_BOUNDS.items():
+            if key not in value:
+                continue
+            item = value[key]
+            if isinstance(item, bool) or not isinstance(item, (int, float)):
+                raise TypeError(f"hyperparams.{key} must be a number")
+            if integer_only and not isinstance(item, int):
+                raise ValueError(f"hyperparams.{key} must be an integer")
+            if not (low <= item <= high):
+                raise ValueError(
+                    f"hyperparams.{key} must be between {low} and {high}"
+                )
+        return value
+
+
+class AdapterEvaluateRequest(BaseModel):
+    dataset_id: uuid.UUID
 
 
 class ChatMessage(BaseModel):

@@ -183,3 +183,34 @@ lora 相对 base 为 0.77×；开销主要来自每 token 的 LoRA 路由与额�
 - **可观测性**：`GET /metrics` 输出 Prometheus 文本格式（HTTP 请求数/耗时、推理请求数与 token、`loraserve_redis_up`/`loraserve_db_up`/`loraserve_engine_running` 状态、引擎 KV blocks/序列数、worker 完成/取消/失败与 token 计数）；`GET /readyz` 聚合 DB、Redis 与引擎线程探活，任一不可用返回 503 并给出各项状态。
 
 说明：Redis 不可用时配额与限流按 fail-closed 返回 503；测试中通过注入 BrokenRedis 覆盖该分支。
+
+## M5：训练控制面、数据集与评测门禁
+
+环境：同 M4B（Windows 原生 `.venv` + WSL2 Docker 中的 Postgres 16 / Redis 7；测试库 `loraserve_test`，每个用例清空）。本机 `.venv` 有 torch 2.6.0+cu124、transformers，但**未安装 peft / bitsandbytes / datasets**，因此未在本机执行真实 GPU QLoRA 训练；worker 全链路用 fake 训练/评测脚本（成功、失败、慢训练被取消、评测崩溃、缺失 adapter 产物）覆盖，训练/评测真实入口 `training/train_lora.py`、`training/evaluate_lora.py` 需在装齐 GPU 依赖的环境复验。
+
+```bash
+# 后端测试与 lint
+./.venv/Scripts/python.exe -m pytest tests/server -q
+./.venv/Scripts/python.exe -m ruff check engine/server tests/server tests/test_worker.py
+
+# 全量测试
+./.venv/Scripts/python.exe -m pytest -q
+```
+
+结果：
+
+- `tests/server`：**98 passed**（在 M4B 的 79 项基础上新增 `test_m5.py` 19 项）。
+- `tests/test_worker.py`：**5 passed**；全量 `pytest`：**191 passed, 7 skipped in 40.61s**（7 个 skip 为既有的 GPU/Triton 用例）。
+- `ruff check engine/server tests/server tests/test_worker.py`：`All checks passed!`（仓库中 `engine/kernels/sgmv.py`、`engine/model/lora.py`、`engine/model/runner.py`、`engine/types.py` 尚有 21 条既有 lint 告警，本阶段未触碰）。
+
+覆盖内容：
+
+- **数据集**：`POST /v1/datasets` 以 multipart 上传 JSONL（`name`、`format=sft|dpo|tool_call`、`file`），按格式逐行校验并统计样本数，计算 sha256 后落盘到 `LORASERVE_DATASETS_DIR`（默认 `datasets/`，按 dataset_id 存文件）；超过 `LORASERVE_MAX_DATASET_BYTES`（默认 50MB）返回 413 `dataset_too_large`；非法 name/format 400、非法 JSONL 400 `invalid_dataset`；需要 control scope，跨租户数据集不可见；`GET /v1/datasets` 返回本租户列表。
+- **训练任务与队列**：`POST /v1/fine_tuning/jobs` 校验 `adapter_name` 格式、`dataset_id` 归属、`base_model`（缺省取服务 `model_name`）、`hyperparams` 白名单与范围（rank 1–64、lora_alpha 1–128、lora_dropout 0–0.5、epochs 0.01–20、learning_rate 1e-6–0.1、batch_size 1–64、max_seq_len 8–8192、seed uint32）；`client_token` 幂等重复提交返回同一任务 HTTP 200；`GET /v1/fine_tuning/jobs`（`status`、`limit`）、`GET /v1/fine_tuning/jobs/{id}`、`POST /v1/fine_tuning/jobs/{id}/cancel`（终态 409 `job_not_cancellable`）；`GET /admin/jobs` 可跨租户过滤。
+- **worker（`engine.server.training_worker`，`--once` 可单任务运行）**：`SELECT ... FOR UPDATE SKIP LOCKED` 领取 `QUEUED` 任务并递增 `attempts`、记录 `worker_id`/lease/心跳；每 `LORASERVE_TRAINING_HEARTBEAT_INTERVAL` 续租；超过 `LORASERVE_TRAINING_LEASE_SECONDS`（默认 30s）无心跳的 `RUNNING` 任务被回收，`attempts` 未超 `LORASERVE_MAX_TRAINING_ATTEMPTS`（默认 3）则重新排队，否则 `FAILED`；领取/回收都通过 attempt/fencing 校验（旧 worker 的迟到写入被拒绝）；取消置 `cancel_requested`，worker 轮询到后在任务边界终止整个子进程树（Windows `taskkill /F /T`，POSIX 进程组 kill），任务转 `CANCELLED`，保留临时目录清理。
+- **训练与评测子进程**：训练 spec JSON 交给 `training/train_lora.py`，进度写 progress 文件并同步到任务 `progress`；成功后登记 adapter（若未存在则创建 `PENDING_EVAL` 记录，artifact 路径指向输出目录），随后自动调用评测：`training/evaluate_lora.py` 在指定数据集上计算 loss/score，结果写 `eval_runs`（含 `metrics.score`、`passed`、`dataset_id`、`run_id`），score ≥ `LORASERVE_EVAL_THRESHOLD`（默认 0.5）则 adapter 置 `ACTIVE` 并可由推理 API 按 `adapter_name` 调用，否则 `REJECTED`；训练失败/评测崩溃/缺少 adapter 产物都会使任务 `FAILED`（可重试）并记录错误；`POST /v1/adapters/{id}/evaluate` 可对指定数据集手动重跑评测（需 control scope 且 adapter/dataset 归属本租户）。
+- **上线门禁与版本**：`POST /v1/adapters/{id}/activate` 只接受已通过评测（`eval_runs.passed=true`）的 adapter，否则 409；`GET /v1/adapters/{id}/evaluations` 返回真实评测历史（M4A 时为空列表）；训练产出 adapter 的版本/状态流转 `PENDING_EVAL → ACTIVE | REJECTED` 与 `POST /v1/adapters` 注册的版本共用同一张 `adapters` 表。
+- **可观测性**：`/metrics` 新增 `loraserve_training_jobs{status=...}`（按状态计数）与 `loraserve_training_worker_heartbeat_lag_seconds`（运行中任务的最大心跳滞后秒数，无 RUNNING 任务时省略样本）；`/readyz`、`/admin/audit` 记录 `dataset.upload`、`training_job.create`、`training_job.cancel`、`adapter.evaluate` 等审计事件。
+- **跨平台子进程实现**：Windows 上 psycopg 的异步访问要求 `WindowsSelectorEventLoopPolicy`，该事件循环不支持 `asyncio.create_subprocess_exec`（`NotImplementedError`），因此 worker 统一改用 `subprocess.Popen` + `asyncio.to_thread` 轮询 `proc.wait(timeout=poll_interval)`（`TimeoutExpired` 视为仍在运行），取消/超时/心跳丢失时在 `timeout` 内调用 `_terminate_process` 杀进程树；`tests/test_worker.py` 的慢客户端用例也在修复后稳定通过（用 `max_model_len=256` 时需要 ≥128 个 KV block，否则引擎按 OOM 报错；消费端每 50ms 取一次才能稳定触发 size-1 token 队列溢出）。
+
+说明：以上 M5 结果基于 fake 训练/评测脚本与真实 Postgres/Redis；未验证 GPU 上的真实 QLoRA 训练收敛、PEFT 权重导出格式与 `training/evaluate_lora.py` 的真实 loss 打分（代码已按 `training/dataset.py` 的 sft/dpo/tool_call 解析实现，但依赖 peft/bitsandbytes 的部分需在 GPU 环境安装后复跑）。

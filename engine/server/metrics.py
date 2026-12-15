@@ -58,6 +58,8 @@ class MetricsRegistry:
         redis_up: bool = True,
         db_up: bool = True,
         engine_running: bool = False,
+        training_counts: dict[str, int] | None = None,
+        training_heartbeat_lag: float | None = None,
     ) -> str:
         lines: list[str] = []
 
@@ -119,6 +121,23 @@ class MetricsRegistry:
             "1 when the engine worker thread is running.",
             [({}, 1 if engine_running else 0)],
         )
+        if training_counts is not None:
+            gauge(
+                "loraserve_training_jobs",
+                "Fine-tuning jobs by status.",
+                [
+                    ({"status": status}, float(count))
+                    for status, count in sorted(training_counts.items())
+                ],
+            )
+            lag_samples: list[tuple[dict[str, str], float]] = []
+            if training_heartbeat_lag is not None:
+                lag_samples.append(({}, float(training_heartbeat_lag)))
+            gauge(
+                "loraserve_training_worker_heartbeat_lag_seconds",
+                "Seconds since the latest heartbeat of any RUNNING training job.",
+                lag_samples,
+            )
 
         if snapshot is not None:
             gauge(

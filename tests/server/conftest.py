@@ -321,6 +321,8 @@ def settings(tmp_path) -> ServerSettings:
         database_url=TEST_DB_URL,
         api_key_pepper=PEPPER,
         adapters_dir=adapters_dir,
+        datasets_dir=tmp_path / "datasets",
+        training_runs_dir=tmp_path / "training_runs",
         base_model_name="base",
         max_model_len=64,
         default_max_tokens=8,
@@ -347,6 +349,7 @@ async def client(db: Database, settings: ServerSettings, redis: Redis):
         http_client.worker = worker  # type: ignore[attr-defined]
         http_client.app = app  # type: ignore[attr-defined]
         http_client.redis = redis  # type: ignore[attr-defined]
+        http_client.db = db  # type: ignore[attr-defined]
         yield http_client
         await _drain_background(app)
         producer_tasks = [

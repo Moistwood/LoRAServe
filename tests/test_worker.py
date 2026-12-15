@@ -34,12 +34,14 @@ class CountingRunner:
         ]
 
 
-def make_engine(runner: CountingRunner) -> Engine:
+def make_engine(
+    runner: CountingRunner, max_model_len: int = 32, num_gpu_blocks: int = 16
+) -> Engine:
     config = EngineConfig(
         model_name="fake",
         block_size=4,
-        num_gpu_blocks=16,
-        max_model_len=32,
+        num_gpu_blocks=num_gpu_blocks,
+        max_model_len=max_model_len,
         max_num_batched_tokens=128,
         max_num_seqs=8,
         dtype="float32",
@@ -135,8 +137,15 @@ class TestEngineWorker(unittest.IsolatedAsyncioTestCase):
             worker.stop()
 
     async def test_slow_client_gets_error_and_sequence_is_cancelled(self) -> None:
+        # The context must be long enough that the sequence cannot finish on
+        # its own before the slow-client cancellation lands (Windows sleep
+        # granularity can make each engine step much slower than delay_s).
         worker = EngineWorker(
-            make_engine(CountingRunner(delay_s=0.001)),
+            make_engine(
+                CountingRunner(delay_s=0.002),
+                max_model_len=256,
+                num_gpu_blocks=128,
+            ),
             idle_timeout=0.005,
             stream_queue_size=1,
         )
@@ -145,12 +154,18 @@ class TestEngineWorker(unittest.IsolatedAsyncioTestCase):
             stream = await worker.submit_stream(
                 [9], sampling_params=SamplingParams(max_tokens=200)
             )
-            # Let the bounded queue overflow without consuming anything.
+            # Let the bounded queue overflow: consume much more slowly than
+            # the engine produces (a 50ms cadence cannot keep a size-1 queue
+            # from filling even with Windows' coarse sleep granularity).
             event = None
-            for _ in range(50):
-                await asyncio.sleep(0.01)
-                event = await asyncio.wait_for(stream.events.get(), timeout=2.0)
-                if event["type"] == "error":
+            for _ in range(100):
+                await asyncio.sleep(0.05)
+                try:
+                    candidate = stream.events.get_nowait()
+                except asyncio.QueueEmpty:
+                    continue
+                if candidate["type"] == "error":
+                    event = candidate
                     break
             self.assertIsNotNone(event)
             self.assertEqual(event["type"], "error")
