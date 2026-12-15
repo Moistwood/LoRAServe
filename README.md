@@ -13,7 +13,7 @@
 - [x] M0 在 4060 上跑通 `Qwen2.5-0.5B-Instruct`，记录基线数据（见 [docs/results.md](docs/results.md)）
 - [x] M1 朴素推理引擎 + 分页 KV Cache + HF 一致性测试（`benchmarks/parity_check.py` 用于真实模型验收）
 - [x] M2 连续批处理 + 分块 Prefill + 调度循环（见 [docs/results.md](docs/results.md)）
-- [ ] M3 适配器池 + Triton SGMV kernel（多 LoRA 异构批处理）
+- [x] M3 适配器池 + Triton SGMV kernel + 引擎端到端多 LoRA 路由（见 [docs/results.md](docs/results.md)）
 - [ ] M4 平台控制面：FastAPI + Postgres + Redis、租户/API Key/scope 鉴权、限流、配额与用量、OpenAI 兼容 API + SSE + 取消
 - [ ] M5 训练平台：数据集上传、训练任务队列/worker/重试/取消、QLoRA、评测门禁、adapter 版本
 - [ ] M6 稳定性与运维：故障注入、压测、配额对账重建、管理 CLI（可选简单管理页）
@@ -51,7 +51,15 @@ cd /d/loraserve
 .venv/Scripts/python.exe benchmarks/baseline.py --model Qwen/Qwen2.5-0.5B-Instruct --max-new-tokens 128 --repeats 3
 ```
 
-注意：Triton kernel 仍建议在 WSL2/Linux 下开发，Windows 原生环境不安装 Triton；M4 的 Postgres/Redis 也计划在 WSL2 内用 docker compose 启动（详见 [docs/design.md](docs/design.md) 4.5 节）。
+注意：Triton kernel 需在 WSL2/Linux 下开发，Windows 原生环境不安装 Triton；M4 的 Postgres/Redis 也计划在 WSL2 内用 docker compose 启动（详见 [docs/design.md](docs/design.md) 4.5 节）。
+
+### WSL2 环境（当前已配置）
+
+WSL2 Ubuntu 中用 uv 安装了 Python 3.12 虚拟环境 `~/.venvs/loraserve`（torch 2.6.0、triton 3.2.0、transformers 5.27.1、accelerate、safetensors），无需系统 pip/sudo。仓库在 WSL 中位于 `/mnt/d/loraserve`，模型缓存位于 `/mnt/d/models/Qwen2.5-0.5B-Instruct`：
+
+```bash
+wsl.exe -d Ubuntu -e bash -lc 'cd /mnt/d/loraserve && export PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 && "$HOME/.venvs/loraserve/bin/python" -m unittest discover -s tests -q'
+```
 
 如果只跑纯 Python 测试（例如当前 Windows 环境），不需要安装任何第三方依赖：
 
@@ -93,6 +101,20 @@ HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1 \
 
 脚本会分别以串行和连续批处理方式各跑 16 条请求、每条最多生成 32 个 token，打印 wall time、输出吞吐、median TTFT 与请求延迟；连续批处理输出吞吐更高时打印 `RESULT: PASS`。模型也可以传 Hugging Face repo id（需能访问模型仓库）。
 
+### M3 验收
+
+```bash
+# 在 WSL2 中运行（Triton kernel 需要 Linux + CUDA）
+cd /mnt/d/loraserve
+export PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+"$HOME/.venvs/loraserve/bin/python" -m unittest discover -s tests -q
+
+# 多 LoRA parity + 吞吐（默认生成两个合成 rank=8 adapter；也可用 --adapter-a/--adapter-b 传真实 PEFT 目录）
+"$HOME/.venvs/loraserve/bin/python" benchmarks/lora_check.py \
+  --model /mnt/d/models/Qwen2.5-0.5B-Instruct --backend triton
+# 只对齐 PyTorch 参考路径：--backend reference --skip-throughput
+```
+
 ## 目录结构
 
 ```
@@ -109,8 +131,9 @@ loraserve/
 │  │  └─ adapter_pool.py     # 适配器内存池（M3 实现）
 │  ├─ kernels/
 │  │  ├─ paged_attention.py  # Triton decode kernel（M3）
-│  │  └─ sgmv.py             # 多 LoRA 分段矩阵乘（分组已实现，kernel 待写）
+│  │  └─ sgmv.py             # 多 LoRA 分段矩阵乘（Triton kernel，M3）
 │  ├─ model/
+│  │  ├─ lora.py             # LoRA 加载、MultiLoRALinear 包装与参考路径（M3）
 │  │  └─ runner.py           # 模型加载 / 批量 forward（M2）
 │  ├─ scheduler/
 │  │  └─ scheduler.py        # 调度循环：chunked prefill / 抢占 / 优先队列（M2）
@@ -124,7 +147,8 @@ loraserve/
 ├─ benchmarks/
 │  ├─ baseline.py            # M0 HF 基线
 │  ├─ parity_check.py        # M1 真实模型 greedy 一致性验收
-│  └─ throughput.py          # M2 串行 vs 连续批处理吞吐验收
+│  ├─ throughput.py          # M2 串行 vs 连续批处理吞吐验收
+│  └─ lora_check.py          # M3 多 LoRA parity + 吞吐验收
 └─ docs/
    ├─ design.md
    └─ results.md             # 里程碑实验与验收记录

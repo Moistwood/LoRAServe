@@ -82,3 +82,40 @@ HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1 \
 | continuous batching（16 并发） | 2.846 s | 179.90 tok/s | 96.46 ms | 2846.00 ms |
 
 连续批处理吞吐为串行的 **5.01×**（脚本输出 `RESULT: PASS`）。batched 模式一次提交 16 条请求，调度循环把 16 路 decode 合并为一步，因此单请求延迟比串行高，但总吞吐显著提升。
+
+## M3：多 LoRA 异构批处理（适配器池 + Triton SGMV kernel + 引擎端到端路由）
+
+单元测试（共 95 项，其中 M3 新增 27 项）：
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 .venv/Scripts/python.exe -m unittest discover -s tests -q   # Windows：Ran 95 tests, OK (skipped=7)
+# WSL2（含 Triton kernel 测试）：
+wsl.exe -d Ubuntu -e bash -lc 'cd /mnt/d/loraserve && "$HOME/.venvs/loraserve/bin/python" -m unittest discover -s tests -q'   # Ran 95 tests, OK
+```
+
+覆盖内容：
+
+- `AdapterPool` 的注册/校验/槽位分配/异步 H2D/空闲驱逐/引用计数，以及 LoRA safetensors 加载器（PEFT 键名、rank/alpha、safetensors-only）；
+- Triton SGMV kernel 的分组正确性与数值对照；
+- tiny Qwen2 模型上的 `Engine` 端到端多 LoRA：混合 A/B/base 批与各 adapter 合并权重后的 HF greedy 一致、chunked prefill 下 adapter 槽位常驻、未知 adapter / 池满 / OOM / forward 异常时的错误与槽位回收。
+
+真实模型验收（WSL2 Ubuntu + RTX 4060 Laptop，CUDA，`Qwen2.5-0.5B-Instruct`，float16，2 个 adapter 槽位，合成 rank=8 / alpha=16 PEFT adapter，`weight_scale=0.005`）：
+
+```bash
+cd /mnt/d/loraserve
+export PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+"$HOME/.venvs/loraserve/bin/python" benchmarks/lora_check.py \
+  --model /mnt/d/models/Qwen2.5-0.5B-Instruct --backend triton
+```
+
+- 结果：`lora_backend: triton`，4 条混合请求（a / b / base / a）全部 `match=True`（4/4），其中 base 请求与基线一致，adapter 请求相对 base 有变化；`RESULT: PASS`。
+- `--backend reference --skip-throughput` 同样 4/4 匹配，说明 Triton kernel 与 PyTorch 参考路径对齐。
+- 数值说明：合成 adapter 最初使用 `weight_scale=0.05` 时，fp16 合并权重参考与逐 token 在线 LoRA 因舍入落在 argmax 边界附近而全部分叉；在 fp32 下两者 logits 最大差仅 2.67e-5。改为贴近真实训练幅度的 0.005 并采用合并权重参照后，fp16 下逐 token 一致。
+- 吞吐（16 条请求 × 每条 32 tokens，Triton 后端）：
+
+| 模式 | wall time | 输出吞吐 | median TTFT |
+| --- | --- | --- | --- |
+| base（无 adapter） | 3.648 s | 140.36 tok/s | 94.62 ms |
+| lora（a/b 混合） | 4.712 s | 108.66 tok/s | 133.35 ms |
+
+lora 相对 base 为 0.77×；开销主要来自每 token 的 LoRA 路由与额外矩阵乘。
