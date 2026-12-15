@@ -115,6 +115,8 @@ export PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 # 只对齐 PyTorch 参考路径：--backend reference --skip-throughput
 ```
 
+吞吐压测对同一请求集依次运行 base 批、A/B 混合批与按 adapter 串行批（先跑完所有 A，再跑完所有 B，同一 adapter 不混合批处理），并打印 `lora mixed vs serial` 与 `lora mixed vs base` 两个比值；`--json` 输出里对应 `lora_serial_per_adapter` 与 `lora_mixed_vs_serial_throughput_ratio`。
+
 ### M4A 验收（平台控制面 + 非流式推理）
 
 ```bash

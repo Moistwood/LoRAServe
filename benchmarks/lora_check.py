@@ -7,7 +7,9 @@ adapters (or uses ``--adapter-a`` / ``--adapter-b`` directories), then:
    checks greedy token-for-token parity against HuggingFace ``generate`` with
    the LoRA deltas merged into the reference weights.
 2. Benchmarks continuous batching with alternating adapters and compares it
-   with a base-only batch of the same size.
+   with (a) a base-only batch of the same size and (b) a per-adapter serial
+   baseline that first runs every adapter-A request to completion, then every
+   adapter-B request (same request workload, no mixed-adapter batching).
 
 Run on the WSL2 GPU environment:
 
@@ -153,22 +155,41 @@ def summarize(elapsed_seconds, output_tokens, ttfts_ms, latencies_ms):
     }
 
 
-def run_batched(engine, prompt_ids_list, *, num_requests, max_new_tokens, adapter_ids, device):
+def build_bench_plan(prompt_ids_list, *, num_requests, adapter_ids):
+    """Deterministic workload: request i uses prompt i and adapter i % len(adapters)."""
+    return [
+        (
+            list(prompt_ids_list[index % len(prompt_ids_list)]),
+            adapter_ids[index % len(adapter_ids)],
+        )
+        for index in range(num_requests)
+    ]
+
+
+def group_plan_by_adapter(plan):
+    """Split a workload into per-adapter groups ordered by first appearance."""
+    order = []
+    groups = {}
+    for prompt_ids, adapter_id in plan:
+        if adapter_id not in groups:
+            groups[adapter_id] = []
+            order.append(adapter_id)
+        groups[adapter_id].append((prompt_ids, adapter_id))
+    return [(adapter_id, groups[adapter_id]) for adapter_id in order]
+
+
+def _run_plan_raw(engine, plan, *, max_new_tokens, device):
     import torch
 
     from engine.types import Request, SamplingParams
 
     sampling = SamplingParams(temperature=0.0, max_tokens=max_new_tokens)
-    requests = []
-    for index in range(num_requests):
-        requests.append(
-            Request(
-                prompt_ids=list(prompt_ids_list[index % len(prompt_ids_list)]),
-                sampling_params=sampling,
-                adapter_id=adapter_ids[index % len(adapter_ids)],
-            )
+    sequences = [
+        engine.add_request(
+            Request(prompt_ids=list(prompt_ids), sampling_params=sampling, adapter_id=adapter_id)
         )
-    sequences = [engine.add_request(request) for request in requests]
+        for prompt_ids, adapter_id in plan
+    ]
     ttfts = {}
     start = time.perf_counter()
     while any(sequence.status.value != "finished" for sequence in sequences):
@@ -182,7 +203,44 @@ def run_batched(engine, prompt_ids_list, *, num_requests, max_new_tokens, adapte
     elapsed = time.perf_counter() - start
     outputs = sum(sequence.num_generated_tokens for sequence in sequences)
     latencies = [elapsed * 1000.0] * len(sequences)
-    return summarize(elapsed, outputs, list(ttfts.values()), latencies)
+    return elapsed, outputs, list(ttfts.values()), latencies
+
+
+def run_plan(engine, plan, *, max_new_tokens, device):
+    elapsed, outputs, ttfts, latencies = _run_plan_raw(
+        engine, plan, max_new_tokens=max_new_tokens, device=device
+    )
+    return summarize(elapsed, outputs, ttfts, latencies)
+
+
+def run_batched(engine, prompt_ids_list, *, num_requests, max_new_tokens, adapter_ids, device):
+    plan = build_bench_plan(
+        prompt_ids_list, num_requests=num_requests, adapter_ids=adapter_ids
+    )
+    return run_plan(engine, plan, max_new_tokens=max_new_tokens, device=device)
+
+
+def run_serial_per_adapter(engine, plan, *, max_new_tokens, device):
+    """Baseline: run every adapter's batch to completion one adapter at a time.
+
+    The same request workload is executed, but requests for adapter A and
+    adapter B are never batched together; wall time and output tokens add up
+    across the per-adapter runs. TTFT is measured from each group's start.
+    """
+    groups = group_plan_by_adapter(plan)
+    elapsed = 0.0
+    outputs = 0
+    ttfts = []
+    latencies = []
+    for _adapter_id, subplan in groups:
+        run_elapsed, run_outputs, run_ttfts, _ = _run_plan_raw(
+            engine, subplan, max_new_tokens=max_new_tokens, device=device
+        )
+        elapsed += run_elapsed
+        outputs += run_outputs
+        ttfts.extend(run_ttfts)
+        latencies.extend([run_elapsed * 1000.0] * len(subplan))
+    return summarize(elapsed, outputs, ttfts, latencies)
 
 
 def drive(engine, sequences, max_steps: int = 500) -> None:
@@ -370,13 +428,14 @@ def main() -> int:
             adapter_ids=[None],
             device=device,
         )
-        lora_metrics = run_batched(
-            engine,
-            prompt_ids_list,
-            num_requests=args.num_requests,
-            max_new_tokens=args.bench_max_new_tokens,
-            adapter_ids=["a", "b"],
-            device=device,
+        workload = build_bench_plan(
+            prompt_ids_list, num_requests=args.num_requests, adapter_ids=["a", "b"]
+        )
+        lora_metrics = run_plan(
+            engine, workload, max_new_tokens=args.bench_max_new_tokens, device=device
+        )
+        serial_metrics = run_serial_per_adapter(
+            engine, workload, max_new_tokens=args.bench_max_new_tokens, device=device
         )
         if any(slot.ref_count != 0 for slot in pool.slots):
             raise SystemExit("RESULT: FAIL (adapter slots still pinned after benchmark)")
@@ -387,18 +446,23 @@ def main() -> int:
             if base_metrics["output_tokens_per_s"] > 0
             else 0.0
         )
+        mixed_vs_serial = (
+            lora_metrics["output_tokens_per_s"] / serial_metrics["output_tokens_per_s"]
+            if serial_metrics["output_tokens_per_s"] > 0
+            else 0.0
+        )
         payload["throughput"] = {
             "num_requests": args.num_requests,
             "max_new_tokens": args.bench_max_new_tokens,
             "adapter_pattern": ["a", "b"],
             "base": base_metrics,
             "lora": lora_metrics,
+            "lora_serial_per_adapter": serial_metrics,
             "lora_vs_base_throughput_ratio": ratio,
+            "lora_mixed_vs_serial_throughput_ratio": mixed_vs_serial,
         }
         print(
-            "\nthroughput (num_requests={}, max_new_tokens={}):".format(
-                args.num_requests, args.bench_max_new_tokens
-            )
+            f"\nthroughput (num_requests={args.num_requests}, max_new_tokens={args.bench_max_new_tokens}):"
         )
         print(
             "  base : {:.3f} s, {:.2f} tok/s, median TTFT {:.2f} ms".format(
@@ -408,12 +472,23 @@ def main() -> int:
             )
         )
         print(
-            "  lora : {:.3f} s, {:.2f} tok/s, median TTFT {:.2f} ms, lora/base {:.2f}x".format(
+            "  lora mixed (A/B in one continuous batch): {:.3f} s, {:.2f} tok/s, "
+            "median TTFT {:.2f} ms".format(
                 lora_metrics["wall_seconds"],
                 lora_metrics["output_tokens_per_s"],
                 lora_metrics["median_ttft_ms"] or 0.0,
-                ratio,
             )
+        )
+        print(
+            "  lora serial (all A, then all B): {:.3f} s, {:.2f} tok/s, "
+            "median TTFT {:.2f} ms".format(
+                serial_metrics["wall_seconds"],
+                serial_metrics["output_tokens_per_s"],
+                serial_metrics["median_ttft_ms"] or 0.0,
+            )
+        )
+        print(
+            f"  lora mixed vs serial: {mixed_vs_serial:.2f}x; lora mixed vs base: {ratio:.2f}x"
         )
 
     payload["passed"] = all_matched and runner.lora_backend == expected_backend

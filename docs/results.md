@@ -115,10 +115,12 @@ export PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 
 | 模式 | wall time | 输出吞吐 | median TTFT |
 | --- | --- | --- | --- |
-| base（无 adapter） | 3.648 s | 140.36 tok/s | 94.62 ms |
-| lora（a/b 混合） | 4.712 s | 108.66 tok/s | 133.35 ms |
+| base（无 adapter） | 3.067 s | 166.95 tok/s | 94.66 ms |
+| lora（a/b 混合批） | 4.346 s | 117.80 tok/s | 141.66 ms |
+| lora（按 adapter 串行，同一请求集：先跑完所有 a 再跑所有 b） | 6.511 s | 78.64 tok/s | 116.06 ms |
 
-lora 相对 base 为 0.77×；开销主要来自每 token 的 LoRA 路由与额外矩阵乘。
+- a/b 混合批相对按 adapter 串行（不混合批处理）为 **1.50×** 输出吞吐（117.80 / 78.64），即多个 LoRA 共享连续批处理带来的收益；混合批相对 base 为 0.71×，开销主要来自每 token 的 LoRA 路由与额外矩阵乘。
+- 串行基线复用同一请求构造（`build_bench_plan`），只是把请求按 adapter 分组后依次提交；`--json` 输出中为 `lora_serial_per_adapter` 与 `lora_mixed_vs_serial_throughput_ratio`。
 
 ## M4A：平台控制面 + 非流式推理
 
