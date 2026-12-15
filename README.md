@@ -12,7 +12,7 @@
 - [x] M0 基线脚本 `benchmarks/baseline.py`
 - [x] M0 在 4060 上跑通 `Qwen2.5-0.5B-Instruct`，记录基线数据（见 [docs/results.md](docs/results.md)）
 - [x] M1 朴素推理引擎 + 分页 KV Cache + HF 一致性测试（`benchmarks/parity_check.py` 用于真实模型验收）
-- [ ] M2 连续批处理 + 分块 Prefill + 调度循环
+- [x] M2 连续批处理 + 分块 Prefill + 调度循环（见 [docs/results.md](docs/results.md)）
 - [ ] M3 适配器池 + Triton SGMV kernel（多 LoRA 异构批处理）
 - [ ] M4 平台控制面：FastAPI + Postgres + Redis、租户/API Key/scope 鉴权、限流、配额与用量、OpenAI 兼容 API + SSE + 取消
 - [ ] M5 训练平台：数据集上传、训练任务队列/worker/重试/取消、QLoRA、评测门禁、adapter 版本
@@ -79,25 +79,41 @@ PYTHONDONTWRITEBYTECODE=1 .venv/Scripts/python.exe -m unittest discover -s tests
   --model Qwen/Qwen2.5-0.5B-Instruct --max-new-tokens 16
 ```
 
+### M2 验收
+
+```bash
+# 纯 Python 单元测试（共 68 项，含 tiny 模型批量 greedy 一致性）
+PYTHONDONTWRITEBYTECODE=1 .venv/Scripts/python.exe -m unittest discover -s tests -v
+
+# 串行 vs 连续批处理吞吐压测（本机模型目录为 D:/models/Qwen2.5-0.5B-Instruct）
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1 \
+  .venv/Scripts/python.exe benchmarks/throughput.py \
+  --model D:/models/Qwen2.5-0.5B-Instruct --num-requests 16 --max-new-tokens 32
+```
+
+脚本会分别以串行和连续批处理方式各跑 16 条请求、每条最多生成 32 个 token，打印 wall time、输出吞吐、median TTFT 与请求延迟；连续批处理输出吞吐更高时打印 `RESULT: PASS`。模型也可以传 Hugging Face repo id（需能访问模型仓库）。
+
 ## 目录结构
 
 ```
 loraserve/
 ├─ engine/
 │  ├─ config.py              # EngineConfig
-│  ├─ types.py               # Request / Sequence / SamplingParams
-│  ├─ engine.py              # M1 单请求朴素引擎（prefill + decode + 块增长）
+│  ├─ types.py               # Request / Sequence / SamplingParams / StepOutput
+│  ├─ sampling.py            # greedy / temperature / top-p 采样（M2）
+│  ├─ engine.py              # 连续批处理引擎入口（调度 → 批量前向 → 采样 → 回收）
 │  ├─ cache/
 │  │  ├─ block_manager.py    # 分页 KV 块管理（已实现）
-│  │  ├─ paged_kv_cache.py   # HF Cache 适配：分页写入 + 前缀 gather（M1）
+│  │  ├─ paged_kv_cache.py   # 单序列 HF Cache 适配（M1 一致性参照）
+│  │  ├─ batched_kv_cache.py # 多序列批量 HF Cache 适配（M2）
 │  │  └─ adapter_pool.py     # 适配器内存池（M3 实现）
 │  ├─ kernels/
 │  │  ├─ paged_attention.py  # Triton decode kernel（M3）
 │  │  └─ sgmv.py             # 多 LoRA 分段矩阵乘（分组已实现，kernel 待写）
 │  ├─ model/
-│  │  └─ runner.py           # 模型加载 / forward / 采样（M1）
+│  │  └─ runner.py           # 模型加载 / 批量 forward（M2）
 │  ├─ scheduler/
-│  │  └─ scheduler.py        # 调度循环（M2）
+│  │  └─ scheduler.py        # 调度循环：chunked prefill / 抢占 / 优先队列（M2）
 │  └─ server/
 │     ├─ api.py              # FastAPI + SSE（M4）
 │     ├─ quota.py            # 多租户 token 配额（M4）
@@ -107,7 +123,8 @@ loraserve/
 ├─ tests/
 ├─ benchmarks/
 │  ├─ baseline.py            # M0 HF 基线
-│  └─ parity_check.py        # M1 真实模型 greedy 一致性验收
+│  ├─ parity_check.py        # M1 真实模型 greedy 一致性验收
+│  └─ throughput.py          # M2 串行 vs 连续批处理吞吐验收
 └─ docs/
    ├─ design.md
    └─ results.md             # 里程碑实验与验收记录

@@ -17,11 +17,13 @@ class SequenceStatus(Enum):
 
 @dataclass
 class SamplingParams:
-    """Minimal sampling configuration for the MVP (greedy by default)."""
+    """Sampling configuration (greedy by default)."""
 
     temperature: float = 0.0
     top_p: float = 1.0
     max_tokens: int = 64
+    # Optional per-request RNG seed for reproducible non-greedy sampling.
+    seed: int | None = None
 
     def __post_init__(self) -> None:
         if self.max_tokens < 0:
@@ -30,6 +32,8 @@ class SamplingParams:
             raise ValueError("temperature must be non-negative")
         if not 0.0 < self.top_p <= 1.0:
             raise ValueError("top_p must be in (0, 1]")
+        if self.seed is not None and not isinstance(self.seed, int):
+            raise ValueError("seed must be an int or None")
 
 
 @dataclass
@@ -96,3 +100,14 @@ class ForwardBatch:
     """All runs to execute in one engine step."""
 
     runs: list[SequenceRun]
+
+
+@dataclass
+class StepOutput:
+    """Result summary of one ``Engine.step()`` call."""
+
+    finished: list[Sequence] = field(default_factory=list)
+    num_scheduled_seqs: int = 0
+    num_prefill_tokens: int = 0
+    num_decode_tokens: int = 0
+    num_preempted: int = 0

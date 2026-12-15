@@ -48,3 +48,35 @@ PYTHONDONTWRITEBYTECODE=1 .venv/Scripts/python.exe -m unittest discover -s tests
 ```
 
 预期每个 prompt 输出 `match: True`，最后打印 `RESULT: PASS`。
+
+## M2：连续批处理 + 分块 Prefill + 调度循环
+
+单元测试（共 68 项，CPU 即可运行；其中 15 项为 M2 新增）：
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 .venv/Scripts/python.exe -m unittest discover -s tests -v
+```
+
+覆盖内容：
+
+- `BatchedPagedKVCache` 多序列批量写入/汇聚、左 padding、物理槽位映射与校验；
+- `Scheduler` 双请求合批、请求中途加入、chunked prefill、优先级准入、KV 不足时的抢占与重跑、块回收；
+- `sample_token` 的 greedy / temperature / top-p 与 seed 可复现；
+- tiny Qwen2 模型上：批量 greedy 与 HF `generate` 逐 token 一致；混合 decode+prefill、chunked prefill、EOS/长度停止；OOM/异常后 `num_used_blocks == 0`。
+
+真实模型吞吐验收（本机离线模型位于 `D:/models/Qwen2.5-0.5B-Instruct`）：
+
+```bash
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1 \
+  .venv/Scripts/python.exe benchmarks/throughput.py \
+  --model D:/models/Qwen2.5-0.5B-Instruct --num-requests 16 --max-new-tokens 32
+```
+
+本次结果（2026-12-15，RTX 4060 Laptop 8GB，float16，block_size=16，num_gpu_blocks=512，max_num_batched_tokens=512，max_num_seqs=32；16 条请求 × 每条生成 32 tokens，共 512 output tokens；prompt token 长度 25–33）：
+
+| 模式 | wall time | 输出吞吐 | median TTFT | median 请求延迟 |
+| --- | --- | --- | --- | --- |
+| serial（逐请求） | 14.253 s | 35.92 tok/s | 29.01 ms | 869.09 ms |
+| continuous batching（16 并发） | 2.846 s | 179.90 tok/s | 96.46 ms | 2846.00 ms |
+
+连续批处理吞吐为串行的 **5.01×**（脚本输出 `RESULT: PASS`）。batched 模式一次提交 16 条请求，调度循环把 16 路 decode 合并为一步，因此单请求延迟比串行高，但总吞吐显著提升。真实模型的 M1 greedy parity 仍以 `benchmarks/parity_check.py` 为准，本文件尚未记录真实模型 parity 输出。

@@ -129,12 +129,32 @@ class TestEngineFakeRunner(unittest.TestCase):
             engine.generate(make_request([1, 2, 3, 4, 5], max_tokens=1))
         self.assertEqual(engine.block_manager.num_used_blocks, 0)
 
-    def test_non_greedy_not_implemented(self) -> None:
-        engine = make_engine(ScriptedRunner([]))
-        with self.assertRaises(NotImplementedError):
-            engine.generate(
-                Request(prompt_ids=[1], sampling_params=SamplingParams(temperature=0.7))
+    def test_non_greedy_sampling_with_seed_is_reproducible(self) -> None:
+        import torch
+
+        class TorchRunner:
+            eos_token_ids = set()
+
+            def forward(self, batch):
+                run = batch.runs[0]
+                return [torch.tensor([0.05, 0.15, 0.30, 0.50], dtype=torch.float32)]
+
+        def run(seed):
+            engine = make_engine(TorchRunner())
+            return engine.generate(
+                Request(
+                    prompt_ids=[1],
+                    sampling_params=SamplingParams(
+                        temperature=1.0, top_p=0.95, max_tokens=4, seed=seed
+                    ),
+                )
             )
+
+        first, second = run(7), run(7)
+        self.assertEqual(first.generated_ids, second.generated_ids)
+        self.assertEqual(first.finish_reason, "length")
+        self.assertEqual(len(first.generated_ids), 4)
+        self.assertTrue(all(0 <= token < 4 for token in first.generated_ids))
 
     def test_adapter_not_implemented(self) -> None:
         engine = make_engine(ScriptedRunner([]))

@@ -1,16 +1,18 @@
-"""Model runner (M1).
+"""Model runner (M1 reference path, batch-capable since M2).
 
 Responsibilities
 ----------------
 - Load tokenizer / base model.
 - Allocate the paged KV buffer and write K/V into slots given by block tables.
-- Run a forward pass for one or more sequence runs (M1 runs them one by one)
-  and return the logits of the last token of each run.
-- Greedy sampling for M1; sampling params are handled by the caller.
+- Run one batched forward for all sequence runs in a step and return the
+  last-token logits of every run. Runs may mix decode (1 token) and chunked
+  prefill (many tokens) with different context lengths; queries are left-padded
+  and the cache gathers each sequence's paged prefix.
+- Greedy sampling for M1; full sampling params are handled by the caller.
 
 The attention math is HuggingFace's own (eager/SDPA) implementation: the runner
-passes ``PagedKVCache`` to the model, which gathers the full prefix from the
-paged buffer. M3 replaces this hot path with the Triton kernels.
+passes ``BatchedPagedKVCache`` to the model, which gathers the full prefix from
+the paged buffer. M3 replaces this hot path with the Triton kernels.
 """
 
 from __future__ import annotations
@@ -19,11 +21,17 @@ from typing import Any
 
 import torch
 
-from engine.cache.paged_kv_cache import PagedKVCache
+from engine.cache.batched_kv_cache import BatchedPagedKVCache
 from engine.config import EngineConfig
 from engine.types import ForwardBatch, Sequence, SequenceRun
 
-__all__ = ["ForwardBatch", "ModelRunner", "SequenceRun", "build_causal_mask"]
+__all__ = [
+    "ForwardBatch",
+    "ModelRunner",
+    "SequenceRun",
+    "build_batched_causal_mask",
+    "build_causal_mask",
+]
 
 
 def build_causal_mask(
@@ -54,6 +62,68 @@ def build_causal_mask(
     min_value = torch.full((), torch.finfo(dtype).min, dtype=dtype, device=device)
     mask = torch.where(k_positions <= q_positions, zeros, min_value)
     return mask.view(1, 1, q_len, kv_len)
+
+
+def build_batched_causal_mask(
+    q_lens: list[int],
+    start_positions: list[int],
+    dtype: torch.dtype,
+    device: torch.device | str,
+) -> torch.Tensor:
+    """Build an additive mask ``[batch, 1, max_q, max_kv]`` for left-padded runs.
+
+    Real query ``j`` of sequence ``b`` sits at absolute position
+    ``start_b + j`` and attends to keys ``0 .. start_b + j``. Padded query rows
+    (to the left) may attend to all of sequence ``b``'s valid keys so their
+    softmax stays finite; their outputs are discarded. Keys past ``end_b`` are
+    right padding and are masked out.
+    """
+    if len(q_lens) != len(start_positions):
+        raise ValueError("q_lens and start_positions length mismatch")
+    if not q_lens:
+        raise ValueError("q_lens must not be empty")
+    if any(q <= 0 for q in q_lens):
+        raise ValueError("q_lens must be positive")
+    if any(s < 0 for s in start_positions):
+        raise ValueError("start_positions must be non-negative")
+
+    batch_size = len(q_lens)
+    max_q = max(q_lens)
+    ends = [s + q for s, q in zip(start_positions, q_lens)]
+    max_kv = max(ends)
+
+    q_index = torch.arange(max_q, device=device)[None, :]
+    k_index = torch.arange(max_kv, device=device)[None, :]
+    pad_lens = torch.tensor([max_q - q for q in q_lens], dtype=torch.long, device=device)[:, None]
+    starts = torch.tensor(start_positions, dtype=torch.long, device=device)[:, None]
+    ends_t = torch.tensor(ends, dtype=torch.long, device=device)[:, None]
+
+    real_query = q_index >= pad_lens  # [B, max_q]
+    abs_pos = starts + q_index - pad_lens  # [B, max_q]
+    valid_key = k_index < ends_t  # [B, max_kv]
+    causal = k_index.unsqueeze(0) <= abs_pos.unsqueeze(2)  # [B, max_q, max_kv]
+    allowed = torch.where(
+        real_query.unsqueeze(2), causal, valid_key.unsqueeze(1)
+    )
+    zeros = torch.zeros((), dtype=dtype, device=device)
+    min_value = torch.full((), torch.finfo(dtype).min, dtype=dtype, device=device)
+    mask = torch.where(allowed, zeros, min_value)
+    return mask.unsqueeze(1)
+
+
+def build_batched_position_ids(
+    q_lens: list[int],
+    start_positions: list[int],
+    device: torch.device | str,
+) -> torch.Tensor:
+    """Left-padded position ids ``[batch, max_q]``; pad rows use position 0."""
+    max_q = max(q_lens)
+    pad_lens = torch.tensor([max_q - q for q in q_lens], dtype=torch.long, device=device)[:, None]
+    starts = torch.tensor(start_positions, dtype=torch.long, device=device)[:, None]
+    positions = starts + torch.arange(max_q, device=device)[None, :] - pad_lens
+    real_query = torch.arange(max_q, device=device)[None, :] >= pad_lens
+    zeros = torch.zeros((), dtype=torch.long, device=device)
+    return torch.where(real_query, positions, zeros)
 
 
 def _resolve_dtype(name: str) -> torch.dtype:
@@ -164,74 +234,73 @@ class ModelRunner:
             self.eos_token_ids = set()
 
     # ------------------------------------------------------------------ forward
-    def _attention_mask_for(
-        self, q_len: int, kv_len: int, q_offset: int
-    ) -> dict[str, torch.Tensor]:
-        assert self.dtype is not None
-        mask = build_causal_mask(q_len, kv_len, q_offset, self.dtype, self.device)
-        # Qwen2Model indexes the mask dict by each layer's attention type. The
-        # M1 reference path applies the same full causal mask to every type.
-        return {layer_type: mask for layer_type in set(self.layer_types)}
-
     def forward(self, batch: ForwardBatch) -> list[torch.Tensor]:
-        """Run one forward step and return last-token logits per run.
+        """Run one batched forward step and return last-token logits per run.
 
         Each returned tensor is a 1-D float32 tensor of shape ``[vocab_size]``.
         The caller must have allocated enough blocks in each sequence's
-        ``block_table`` to cover ``start + num_tokens`` tokens.
+        ``block_table`` to cover ``start + num_tokens`` tokens. Sequences with
+        different query lengths are left-padded; their logits are read from the
+        final (real) query row.
         """
         if self.model is None or self.kv_buffer is None or self.device is None:
             raise RuntimeError("ModelRunner.load() must be called before forward()")
         if self.dtype is None:
             raise RuntimeError("ModelRunner dtype is not initialized")
+        if not batch.runs:
+            return []
 
-        outputs_logits: list[torch.Tensor] = []
         for run in batch.runs:
-            sequence = run.sequence
-            start = run.start
-            num_tokens = run.num_tokens
-            if num_tokens <= 0:
+            if run.num_tokens <= 0:
                 raise ValueError("SequenceRun.num_tokens must be positive")
-            if start < 0:
+            if run.start < 0:
                 raise ValueError("SequenceRun.start must be non-negative")
-            end = start + num_tokens
+            end = run.start + run.num_tokens
+            sequence = run.sequence
             if end > len(sequence.token_ids):
                 raise ValueError(
-                    f"run [{start}, {end}) exceeds sequence token count {len(sequence.token_ids)}"
+                    f"run [{run.start}, {end}) exceeds sequence token count {len(sequence.token_ids)}"
                 )
-            required_blocks = (
-                end + self.block_size - 1
-            ) // self.block_size
+            required_blocks = (end + self.block_size - 1) // self.block_size
             if len(sequence.block_table) < required_blocks:
                 raise ValueError(
                     f"sequence block_table has {len(sequence.block_table)} blocks, "
                     f"need {required_blocks} for {end} tokens"
                 )
 
-            tokens = sequence.token_ids[start:end]
-            paged_cache = PagedKVCache(
-                kv_buffer=self.kv_buffer,
-                block_table=sequence.block_table,
-                block_size=self.block_size,
-                num_layers=self.num_layers,
-                start_pos=start,
-                num_tokens=num_tokens,
+        q_lens = [run.num_tokens for run in batch.runs]
+        start_positions = [run.start for run in batch.runs]
+        max_q = max(q_lens)
+
+        input_ids = torch.zeros(
+            (len(batch.runs), max_q), dtype=torch.long, device=self.device
+        )
+        for b, run in enumerate(batch.runs):
+            pad = max_q - run.num_tokens
+            tokens = run.sequence.token_ids[run.start : run.start + run.num_tokens]
+            input_ids[b, pad:] = torch.tensor(tokens, dtype=torch.long, device=self.device)
+        position_ids = build_batched_position_ids(q_lens, start_positions, self.device)
+
+        batched_cache = BatchedPagedKVCache(
+            kv_buffer=self.kv_buffer,
+            block_tables=[run.sequence.block_table for run in batch.runs],
+            block_size=self.block_size,
+            num_layers=self.num_layers,
+            start_positions=start_positions,
+            num_tokens=q_lens,
+        )
+        mask = build_batched_causal_mask(q_lens, start_positions, self.dtype, self.device)
+        # Qwen2Model indexes the mask dict by each layer's attention type.
+        attention_mask = {layer_type: mask for layer_type in set(self.layer_types)}
+
+        with torch.inference_mode():
+            outputs = self.model(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                attention_mask=attention_mask,
+                cache=batched_cache,
+                use_cache=True,
+                logits_to_keep=1,
             )
-            input_ids = torch.tensor([tokens], dtype=torch.long, device=self.device)
-            position_ids = torch.arange(
-                start, end, dtype=torch.long, device=self.device
-            ).unsqueeze(0)
-            attention_mask = self._attention_mask_for(num_tokens, end, start)
-
-            with torch.inference_mode():
-                outputs = self.model(
-                    input_ids=input_ids,
-                    position_ids=position_ids,
-                    attention_mask=attention_mask,
-                    cache=paged_cache,
-                    use_cache=True,
-                    logits_to_keep=1,
-                )
-            outputs_logits.append(outputs.logits[0, -1].float())
-
-        return outputs_logits
+        logits = outputs.logits
+        return [logits[b, -1].float() for b in range(len(batch.runs))]
