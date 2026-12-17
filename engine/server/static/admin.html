@@ -27,6 +27,8 @@
     vertical-align: middle; margin-left: 6px;
   }
   .controls { display: flex; align-items: center; gap: 10px; }
+  .link { color: var(--accent); text-decoration: none; font-size: 13px; }
+  .link:hover { text-decoration: underline; }
   .pill { font-size: 12px; padding: 2px 10px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
   .pill.ok { color: var(--ok); border-color: #b6e3c2; background: #eaf7ee; }
   .pill.bad { color: var(--bad); border-color: #f5c2c7; background: #fdecee; }
@@ -67,6 +69,7 @@
 <header>
   <h1>LoraServe 运维面板<span class="tag">只读</span></h1>
   <div class="controls">
+    <a class="link" href="/client">演示客户端</a>
     <span id="status" class="pill">未连接</span>
     <button id="refresh" type="button" disabled>刷新</button>
   </div>

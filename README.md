@@ -269,7 +269,11 @@ curl -s -X POST http://127.0.0.1:8000/v1/chat/completions -H "Authorization: Bea
 # 4) 启动服务后打开只读运维面板（浏览器输入 admin Key，key 只存 sessionStorage）
 #    http://127.0.0.1:8000/admin/ui
 
-# 5) API 并发压测（默认流式；--no-stream 切换非流式；报告 JSON，可 --output 落盘）
+# 5) 演示客户端（浏览器输入带 inference+control scope 的 Key，Key 只存 sessionStorage）
+#    对话/流式生成、数据集上传、训练任务提交与取消、适配器评测/激活/停用、用量
+#    http://127.0.0.1:8000/client
+
+# 6) API 并发压测（默认流式；--no-stream 切换非流式；报告 JSON，可 --output 落盘）
 ./.venv/Scripts/python.exe benchmarks/api_load.py --base-url http://127.0.0.1:8000 \
   --api-key $LORASERVE_API_KEY --requests 64 --concurrency 8 --max-tokens 32
 ```
@@ -280,9 +284,10 @@ curl -s -X POST http://127.0.0.1:8000/v1/chat/completions -H "Authorization: Bea
 - **配额对账**（`engine.server.reconcile`）：`expected = 当月 usage_records 合计 + 未结算 reservation 合计`，`drift = Redis 月度计数 - expected`；只审计不改数据，`--fix` 通过 Lua CAS（仅当 Redis 当前值仍等于快照值才写入）修复，避免覆盖并发的 reserve/settle；报告 `ok/checked/drifted/repaired/tenants[]`（含每租户 `db_tokens/outstanding_tokens/expected_tokens/redis_tokens/drift_tokens/fixed/consistent`）；`--fix` 且实际修复数 > 0 时写 `cli.quota.reconcile` 审计事件。
 - **Redis 计数丢失的懒重建补强**（`engine.server.quota`）：月度计数不存在时重建值 = `usage_records` 合计 + 该租户当月未结算 reservation 合计（扫描 `ls:resv:*`），再 `SET NX` 后进入预扣，避免重建时抹掉在途请求的预扣。
 - **只读运维面板**：`GET /admin/ui`（`engine/server/static/admin.html`，无需鉴权，`Cache-Control: no-store`）读取 `/readyz`、`/admin/tenants`、`/admin/usage`、`/admin/jobs`、`/admin/audit`；无任何写操作，DOM 用 `textContent` 渲染；admin Key 仅存 `sessionStorage`。
+- **演示客户端**：`GET /client`（`engine/server/static/client.html`，无需鉴权、无外部依赖、`Cache-Control: no-store`）是单文件 SPA，按五个标签页直接调用平台 API：对话（`/v1/models` + `/v1/chat/completions`，SSE 增量渲染、停止按钮中止请求、显示 finish_reason/usage/耗时/request_id）、数据集（multipart 上传与列表）、训练任务（提交、进度、取消、活跃时 4s 轮询）、适配器（列表、评测、激活/停用）、用量（按天/按 adapter）；Key 只存 `sessionStorage`，所有 DOM 用 `textContent` 渲染，API Key 不写入 HTML 或 `localStorage`。对话/用量需要 inference scope，数据集/训练/适配器需要 control scope；真正训练需另起 `python -m engine.server.training_worker`。
 - **API 压测脚本**（`benchmarks/api_load.py`）：并发驱动 `/v1/chat/completions`（默认 SSE 流式），报告完成/失败数、RPS、输出 token/s、TTFT（最近秩 p50/p95/p99）与端到端延迟分位数、错误分类（HTTP 状态或 SSE error 事件）；报告不含 API key；全部失败时退出码 1。
 
-验收结果：`tests/server` **109 passed**（M5 的 98 项 + `test_m6.py` 11 项），`tests/test_api_load.py` **4 passed**，全量 `pytest` **206 passed, 7 skipped in 49.55s**（7 个 skip 为既有 GPU/Triton 用例）；改动文件的 `ruff check` 全部通过。未在本机对真实 GPU 推理服务跑压测数字，`benchmarks/api_load.py` 的网络与 SSE 解析逻辑用 `httpx.MockTransport` 覆盖；面板 HTML 经路由测试但未做真实浏览器端到端。
+验收结果：`tests/server` **111 passed**（M5 的 98 项 + `test_m6.py` 12 项），`tests/test_api_load.py` **4 passed**，全量 `pytest` **215 passed, 7 skipped in 52.26s**（7 个 skip 为既有 GPU/Triton 用例）；改动文件的 `ruff check` 全部通过。未在本机对真实 GPU 推理服务跑压测数字，`benchmarks/api_load.py` 的网络与 SSE 解析逻辑用 `httpx.MockTransport` 覆盖；`/admin/ui` 与 `/client` 页面经路由测试（含演示客户端内嵌脚本的 `node --check` 语法检查）覆盖，但未做真实浏览器端到端。
 
 ## 目录结构
 
@@ -331,7 +336,8 @@ loraserve/
 │     ├─ cli.py              # 运维 CLI：租户/Key/配额/用量/任务/对账/审计/ping/migrate（M6）
 │     ├─ reconcile.py        # Redis 月度计数 vs Postgres+reservation 对账与 CAS 修复（M6）
 │     └─ static/
-│        └─ admin.html       # 只读运维面板（M6，/admin/ui）
+│        ├─ admin.html       # 只读运维面板（M6，/admin/ui）
+│        └─ client.html      # 演示客户端（/client，单文件 SPA）
 ├─ training/
 │  ├─ dataset.py             # JSONL 读取、格式探测与 sft/dpo/tool_call 样本解析（M5）
 │  ├─ train_lora.py          # QLoRA/LoRA 训练入口（M5）
@@ -356,3 +362,4 @@ loraserve/
 1. 正确性对照测试先于性能优化：任何引擎改动都必须通过 greedy 输出一致性测试。
 2. 每个里程碑保留可复跑的数字，模型、序列长度、并发数、对比基线写清楚。
 3. 4060 上笔记本 GPU 频率会波动：压测时插电、固定性能模式，可考虑 `nvidia-smi -lgc` 锁频；先 warmup，多轮取中位数和 P99。
+-

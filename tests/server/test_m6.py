@@ -585,6 +585,38 @@ async def test_admin_ui_is_served_without_auth(client):
     assert "sessionStorage" in resp.text
     assert "localStorage" not in resp.text
     assert "DELETE" not in resp.text and "PATCH" not in resp.text
+    assert 'href="/client"' in resp.text
+
+
+# --------------------------------------------------------------- client UI test
+async def test_demo_client_is_served_and_wires_the_demo_flows(client):
+    resp = await client.get("/client")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/html")
+    assert resp.headers["cache-control"] == "no-store"
+    assert "LoraServe 演示客户端" in resp.text
+    # The client must reach every major API surface directly.
+    for endpoint in (
+        "/v1/models",
+        "/v1/chat/completions",
+        "/v1/datasets",
+        "/v1/fine_tuning/jobs",
+        "/v1/adapters",
+        "/v1/usage",
+        "/readyz",
+    ):
+        assert endpoint in resp.text
+    # It streams SSE via fetch (no EventSource: POST cannot carry a body there).
+    assert "ReadableStream" not in resp.text or "getReader" in resp.text
+    assert "getReader" in resp.text
+    assert '"[DONE]"' in resp.text
+    # No embedded credentials, no persistent storage of the API key, and all
+    # rendering goes through textContent (no innerHTML injection sinks).
+    assert 'placeholder="ls_..."' in resp.text
+    assert "sessionStorage" in resp.text
+    assert "localStorage" not in resp.text
+    assert "innerHTML" not in resp.text
+    assert "eval(" not in resp.text
 
 
 # ------------------------------------------------------- Redis flush recovery

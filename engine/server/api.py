@@ -72,6 +72,7 @@ from engine.server.worker import (
 from engine.types import SamplingParams
 
 _ADMIN_UI_PATH = Path(__file__).with_name("static") / "admin.html"
+_CLIENT_UI_PATH = Path(__file__).with_name("static") / "client.html"
 
 
 logger = logging.getLogger("loraserve.api")
@@ -624,6 +625,14 @@ def create_app(
     async def admin_ui():
         return HTMLResponse(
             _ADMIN_UI_PATH.read_text(encoding="utf-8"),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    # ------------------------------------------------------ demo client page
+    @app.get("/client", include_in_schema=False)
+    async def client_ui():
+        return HTMLResponse(
+            _CLIENT_UI_PATH.read_text(encoding="utf-8"),
             headers={"Cache-Control": "no-store"},
         )
 
