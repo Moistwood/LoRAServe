@@ -1,25 +1,61 @@
 # LoRAServe
 
-单卡多租户 LoRA 推理服务平台（WIP）。目标是在一张 8GB 显存 / 24GB 内存的笔记本上，实现支持分页 KV Cache、连续批处理、多 LoRA 异构批处理和 OpenAI 兼容接口的推理服务。
+> 单卡多租户 LoRA 推理与微调平台：在 RTX 4060 Laptop 8GB 显存上自研分页 KV Cache、连续批处理与多 LoRA 异构批处理推理引擎，提供 OpenAI 兼容 API、QLoRA 训练—评测—上线闭环和多租户运营能力。
 
-> 详细设计见 [docs/design.md](docs/design.md)。
+**核心结果（Qwen2.5-0.5B-Instruct / RTX 4060 Laptop 8GB）**
 
-## 当前状态
+| 场景 | 结果 |
+| --- | --- |
+| 连续批处理（16 并发 × 32 token） | 串行 35.92 → 179.90 tok/s（**5.01×**），与 Hugging Face generate 逐 token 对齐 |
+| 多 LoRA 混合批（base + 2 个 adapter） | 混合 117.80 tok/s，按 adapter 串行 78.64 tok/s（**1.50×**） |
+| QLoRA 闭环（200 条工单数据，160 训练 / 40 留出） | 留出集 score 0.1409 → **0.9778**，训练约 33s，训练—评测—上线全流程约 71s |
+| 自动化测试 | **215 passed, 7 skipped**（7 个为 GPU/Triton 用例，在 WSL2 单独跑通） |
 
-- [x] 仓库骨架与设计文档
-- [x] `BlockManager`：分页 KV 块分配、引用计数、`fork` 共享（纯 Python，带单元测试）
-- [x] SGMV token 分组辅助函数（后续 Triton kernel 使用）
-- [x] M0 基线脚本 `benchmarks/baseline.py`
-- [x] M0 在 4060 上跑通 `Qwen2.5-0.5B-Instruct`，记录基线数据（见 [docs/results.md](docs/results.md)）
-- [x] M1 朴素推理引擎 + 分页 KV Cache + HF 一致性测试（`benchmarks/parity_check.py` 用于真实模型验收）
-- [x] M2 连续批处理 + 分块 Prefill + 调度循环（见 [docs/results.md](docs/results.md)）
-- [x] M3 适配器池 + Triton SGMV kernel + 引擎端到端多 LoRA 路由（见 [docs/results.md](docs/results.md)）
-- [x] M4 平台控制面：M4A 完成 FastAPI 控制面、租户/API Key/scope 鉴权、配额表 CRUD 与审计、adapter 注册/上下线与 `/v1/models`、非流式 `/v1/chat/completions`（接入引擎 worker）；M4B 完成 SSE 流式与取消/慢客户端策略、Redis Lua 限流/配额/结算、usage 流水、幂等、`/v1/usage`、`/metrics`
-- [x] M5 训练平台：数据集上传/校验/落盘、训练任务队列与 worker（`SKIP LOCKED` 领取、租约回收、心跳、重试、取消耗子进程树）、QLoRA/LoRA 训练入口、评测子进程与门禁、adapter 版本（见 [docs/results.md](docs/results.md)）
-- [x] M6 稳定性与运维：运维 CLI（租户/Key/配额/用量/任务/审计/ping/migrate）、配额对账与 CAS 修复（含孤儿 reservation 与 Redis 丢失计数后的懒重建）、只读运维面板 `/admin/ui`、API 并发压测脚本（见 [docs/results.md](docs/results.md)）；故障注入以真实 Postgres/Redis + fake worker 的测试覆盖为主
-- [x] 真实 GPU 端到端（WSL2 + RTX 4060 8GB）：真实 QLoRA 训练 + 评测门禁 + adapter 懒加载 + 非流式/流式推理全链路跑通（见 [docs/results.md](docs/results.md) 末节）
+**主要能力**
 
-详细数据模型、接口清单与 12 周排期见 [docs/design.md](docs/design.md) 第 4、6 节。
+- **推理引擎**：块表式 Paged KV Cache + 引用计数共享、连续批处理 / chunked prefill / 抢占重算、adapter 槽位池 + Triton SGMV 多 LoRA 融合、Triton PagedAttention decode kernel。
+- **平台后端**：FastAPI + PostgreSQL + Redis；API Key / Scope 鉴权与租户隔离；SSE 流式输出、stop 序列过滤、取消与慢客户端背压；请求幂等；Redis Lua 原子限流 / 配额预扣与结算；Prometheus 指标、`/readyz`。
+- **训练平台**：数据集上传校验、训练任务队列（`FOR UPDATE SKIP LOCKED` 领取、租约、心跳、重试、取消时终止进程树）、QLoRA / LoRA 训练、评测门禁、adapter 免重启懒加载。
+- **运维与演示**：运维 CLI、配额对账与 CAS 修复、只读运维面板 `/admin/ui`、演示客户端 `/client`（对话 / 数据集 / 训练 / 适配器 / 用量）、API 并发压测脚本。
+
+> 文档：[设计文档](docs/design.md) · [实验结果](docs/results.md) · [面试结构化笔记](docs/interview-notes.md) · [全文背诵稿](docs/recite-notes.md)
+
+## 快速开始
+
+仅跑纯 Python 单元测试（无需 GPU / Postgres / Redis）：
+
+```bash
+python -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -e ".[dev]"
+pytest -q
+```
+
+本地启动平台服务（Postgres + Redis 由 Docker Compose 提供，默认配置适配本地）：
+
+```bash
+cp .env.example .env
+docker compose up -d postgres redis
+pip install -e ".[serve,dev]"    # 真实 GPU 推理/训练另装 ".[gpu]" / ".[train]"
+python -m engine.server.migrate
+python -m engine.server.bootstrap --tenant-name admin   # 明文 API Key 只打印一次，请保存
+python -m engine.server                                 # API 服务 + 引擎线程
+# 打开演示客户端：http://127.0.0.1:8000/client
+# 只读运维面板：  http://127.0.0.1:8000/admin/ui
+```
+
+> 详细环境配置、各里程碑验收命令与示例见下文；模型、数据分组、对比基线均写清楚，所有数字可在 [docs/results.md](docs/results.md) 中找到原始记录。
+
+## 里程碑与实现状态
+
+- [x] M0 基线脚本 `benchmarks/baseline.py`，在 4060 上跑通 `Qwen2.5-0.5B-Instruct` 并记录基线
+- [x] M1 朴素推理引擎 + 分页 KV Cache + HF 一致性测试（`benchmarks/parity_check.py`）
+- [x] M2 连续批处理 + 分块 Prefill + 调度循环
+- [x] M3 适配器池 + Triton SGMV kernel + 引擎端到端多 LoRA 路由
+- [x] M4 平台控制面：M4A FastAPI 控制面、租户 / API Key / scope 鉴权、配额 CRUD 与审计、adapter 注册 / 上下线、非流式对话；M4B SSE 流式与取消 / 慢客户端策略、Redis Lua 限流 / 配额 / 结算、usage 流水、幂等、`/v1/usage`、`/metrics`
+- [x] M5 训练平台：数据集上传 / 校验 / 落盘、训练任务队列与 worker（`SKIP LOCKED`、租约回收、心跳、重试、取消耗子进程树）、QLoRA / LoRA 训练、评测与门禁、adapter 版本
+- [x] M6 稳定性与运维：运维 CLI、配额对账与 CAS 修复、只读运维面板 `/admin/ui`、演示客户端 `/client`、API 并发压测脚本
+- [x] 真实 GPU 端到端（WSL2 + RTX 4060 8GB）：真实 QLoRA 训练 + 评测门禁 + adapter 懒加载 + 非流式 / 流式推理全链路跑通
 
 ## 环境
 
