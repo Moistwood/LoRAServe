@@ -18,7 +18,7 @@
 - **训练平台**：数据集上传校验、训练任务队列（`FOR UPDATE SKIP LOCKED` 领取、租约、心跳、重试、取消时终止进程树）、QLoRA / LoRA 训练、评测门禁、adapter 免重启懒加载。
 - **运维与演示**：运维 CLI、配额对账与 CAS 修复、只读运维面板 `/admin/ui`、演示客户端 `/client`（对话 / 数据集 / 训练 / 适配器 / 用量）、API 并发压测脚本。
 
-> 文档：[设计文档](docs/design.md) · [实验结果](docs/results.md) · [面试结构化笔记](docs/interview-notes.md) · [全文背诵稿](docs/recite-notes.md)
+> 文档：[设计文档](docs/design.md) · [实验结果](docs/results.md) · [面试结构化笔记](docs/interview-notes.md) · [面试背诵稿（精简版）](docs/recite-notes.md)
 
 ## 快速开始
 
